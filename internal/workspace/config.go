@@ -28,8 +28,8 @@ import (
 
 // OperatorConfigName is the operator-wide ConfigMap, in OperatorNamespace,
 // holding settings that cannot be discovered from the cluster (see
-// RancherProjectIDKey). It is never copied into a workspace, and unlike the
-// Harbor credentials Secret it is optional.
+// RancherProjectIDKey and GroupPrefixKey). It is never copied into a
+// workspace, and unlike the Harbor credentials Secret it is optional.
 const OperatorConfigName = "tenant-operator-config"
 
 // operatorConfigData returns the data of the tenant-operator-config ConfigMap.

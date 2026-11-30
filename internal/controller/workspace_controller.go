@@ -428,20 +428,13 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 		Name: w.Spec.Namespace,
 	}
 
-	// Deterministic order, to prevent status flapping.
-	rolesInUse := make(map[tenantv1alpha1.MemberRole]bool)
-	for _, m := range w.Spec.Members {
-		rolesInUse[m.Role] = true
-	}
-
+	// HeldRoles has a deterministic order, which prevents status flapping.
 	newStatus.RoleBindingRefs = nil
-	for _, role := range tenantv1alpha1.AllMemberRoles() {
-		if rolesInUse[role] {
-			newStatus.RoleBindingRefs = append(newStatus.RoleBindingRefs, tenantv1alpha1.ResourceReference{
-				Name:      workspace.WorkspaceRoleBindingName(role),
-				Namespace: w.Spec.Namespace,
-			})
-		}
+	for _, role := range workspace.HeldRoles(w) {
+		newStatus.RoleBindingRefs = append(newStatus.RoleBindingRefs, tenantv1alpha1.ResourceReference{
+			Name:      workspace.WorkspaceRoleBindingName(role),
+			Namespace: w.Spec.Namespace,
+		})
 	}
 
 	if w.Spec.ResourceQuota != nil {

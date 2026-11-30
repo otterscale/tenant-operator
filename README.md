@@ -16,13 +16,33 @@ The OtterScale Tenant Operator reconciles the `Workspace` custom resource (`tena
 For every `Workspace`, the operator reconciles:
 
 - **Namespace** — created with Pod Security Standards labels applied.
-- **RBAC** — RoleBindings for admin, edit, and view roles, grouped by member.
+- **RBAC** — RoleBindings for admin, edit, and view roles, binding the members and groups that hold each role.
 - **Resource constraints** — ResourceQuota and LimitRange when specified.
 - **Network isolation** — default-deny NetworkPolicies with allow rules for the workspace and approved namespaces.
 - **Harbor integration** _(optional)_ — projects, robot accounts, image-pull secrets, and a Flux `HelmRepository` pointing at the registry.
 - **Configuration** — a workspace-level ConfigMap for service-discovery endpoint overrides.
 
 Admission webhooks default and validate `Workspace` resources — auto-generating namespace names, syncing members to labels, and enforcing creation authorization.
+
+## Granting Access to Groups
+
+Besides individual `members`, a `Workspace` can grant a role to every member of a group through the optional `spec.groups` list:
+
+```yaml
+spec:
+  members:
+    - subject: alice@example.com
+      role: admin
+  groups:
+    - name: dev-team   # the group name as the identity provider issues it
+      role: edit       # admin, edit or view, as for members
+```
+
+- **Name**: write the group name exactly as the identity provider issues it, without any prefix. In OtterScale this is the name of a client role of the dashboard's Keycloak client, assigned to the Keycloak groups that should get the access. Each name may appear only once per workspace, must not be empty or whitespace only, must not start or end with whitespace, and is at most 255 characters; Kubernetes naming rules do not apply. A workspace lists at most 256 groups. The API server rejects a list that breaks these rules when it is written, naming the offending entry.
+- **Prefix**: the operator, not the user, adds the prefix. Each group becomes a `Group` subject named `<prefix><name>` in the role's RoleBinding, next to that role's members. The prefix defaults to `oidc:`, which is what the OtterScale server prepends to the groups it forwards. To change it, set the `GroupPrefix` key of the `tenant-operator-config` ConfigMap in `otterscale-system`; every workspace is re-bound when the value changes, and an empty value means the default.
+- **Existence**: the operator does not check that a group exists in the identity provider. A name nobody carries grants nothing.
+- **Admins**: a workspace still needs at least one admin in `members`; an admin group does not count.
+- Groups do not get the `user.otterscale.io/` labels that members get.
 
 ## Built With
 

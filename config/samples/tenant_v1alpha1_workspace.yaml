@@ -26,6 +26,16 @@ spec:
       subject: system:serviceaccount:ci:reporter
       serviceAccount: true
 
+  # Optional. Groups granted access to the workspace, by the group name the
+  # identity provider puts in the token, without a prefix: the operator binds
+  # each one as the Kubernetes group "<GroupPrefix><name>" ("oidc:dev-team"
+  # here). Names are not checked against the identity provider, and each name
+  # may appear only once. Group admins do not count toward the required admin
+  # member above.
+  groups:
+    - name: dev-team
+      role: edit
+
   # Optional. Compute constraints applied to the workspace namespace.
   resourceQuota:
     hard:
