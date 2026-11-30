@@ -142,19 +142,9 @@ type existingMember struct {
 func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName string, desired []ProjectMember) ([]string, error) {
 	basePath := fmt.Sprintf("/api/v2.0/projects/%s/members", projectName)
 
-	resp, err := c.do(ctx, http.MethodGet, basePath, nil)
+	existing, err := c.listProjectMembers(ctx, basePath)
 	if err != nil {
-		return nil, fmt.Errorf("listing project members: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, c.unexpectedStatus("listing project members", resp)
-	}
-
-	var existing []existingMember
-	if err := json.NewDecoder(resp.Body).Decode(&existing); err != nil {
-		return nil, fmt.Errorf("decoding project members: %w", err)
+		return nil, err
 	}
 
 	// Members are removed from this lookup as they are found in desired; whatever
@@ -194,6 +184,46 @@ func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName st
 	return missing, nil
 }
 
+// memberPageSize is the largest page Harbor's member list serves.
+const memberPageSize = 100
+
+// listProjectMembers reads every page of the project's member list. Harbor
+// pages it, ten to a page unless asked otherwise, and a member missed here
+// counts as absent: it would never be removed or re-roled.
+func (c *httpClient) listProjectMembers(ctx context.Context, basePath string) ([]existingMember, error) {
+	var all []existingMember
+	for page := 1; ; page++ {
+		path := fmt.Sprintf("%s?page=%d&page_size=%d", basePath, page, memberPageSize)
+		members, err := c.listProjectMembersPage(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, members...)
+		// A short page is the last one; Harbor answers past the end with none.
+		if len(members) < memberPageSize {
+			return all, nil
+		}
+	}
+}
+
+func (c *httpClient) listProjectMembersPage(ctx context.Context, path string) ([]existingMember, error) {
+	resp, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("listing project members: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, c.unexpectedStatus("listing project members", resp)
+	}
+
+	var members []existingMember
+	if err := json.NewDecoder(resp.Body).Decode(&members); err != nil {
+		return nil, fmt.Errorf("decoding project members: %w", err)
+	}
+	return members, nil
+}
+
 // addProjectMember adds a user to the Harbor project with the given role.
 func (c *httpClient) addProjectMember(ctx context.Context, basePath, username string, roleID int) error {
 	body := map[string]any{
@@ -209,6 +239,8 @@ func (c *httpClient) addProjectMember(ctx context.Context, basePath, username st
 	defer func() { _ = resp.Body.Close() }()
 
 	switch resp.StatusCode {
+	// The member list was read in full, so a 409 means someone else added the
+	// member since; there is nothing left to add.
 	case http.StatusCreated, http.StatusConflict:
 		return nil
 	case http.StatusNotFound:
