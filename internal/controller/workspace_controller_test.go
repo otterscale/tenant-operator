@@ -266,8 +266,9 @@ var _ = Describe("Workspace Controller", func() {
 			fullyReconcile()
 
 			Expect(harborFake.desiredMembers).To(ConsistOf(harbor.ProjectMember{
-				Username: adminUser,
-				RoleID:   harbor.RoleProjectAdmin,
+				Kind:   harbor.MemberUser,
+				Name:   adminUser,
+				RoleID: harbor.RoleProjectAdmin,
 			}))
 		})
 
