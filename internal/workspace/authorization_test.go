@@ -135,6 +135,18 @@ var _ = Describe("AuthorizeCreation", func() {
 			Entry("non-privileged group does not help",
 				authenticationv1.UserInfo{Username: "mallory", Groups: []string{"system:authenticated"}}, false),
 		)
+
+		// The creator vouches for the workspace's first admin; a group anyone
+		// could later be added to does not.
+		It("should deny a creator who is admin only through a group", func() {
+			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+				{Name: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin},
+			}
+
+			err := workspace.AuthorizeCreation(ctx, c,
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, ws)
+			Expect(err).To(MatchError(ContainSubstring("workspace creator must be listed as a member with the 'admin' role")))
+		})
 	})
 
 })
@@ -203,6 +215,107 @@ var _ = Describe("AuthorizeModification", func() {
 			Entry("non-privileged group is denied",
 				authenticationv1.UserInfo{Username: "mallory", Groups: []string{"system:authenticated", "dev-team"}}, false),
 		)
+	})
+
+	// Groups arrive in the caller's identity already prefixed (the OtterScale
+	// server prepends "oidc:"), while spec.groups holds the bare names.
+	Context("group roles", func() {
+		BeforeEach(func() {
+			ctx = context.Background()
+			c = newFakeClient(nil)
+			ws = newWorkspace([]tenantv1alpha1.WorkspaceMember{
+				{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
+			})
+			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+				{Name: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin},
+				{Name: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+				{Name: "auditors", Role: tenantv1alpha1.MemberRoleView},
+			}
+		})
+
+		DescribeTable("should allow or deny based on the caller's groups",
+			func(user authenticationv1.UserInfo, shouldSucceed bool) {
+				err := workspace.AuthorizeModification(ctx, c, user, ws)
+				if shouldSucceed {
+					Expect(err).NotTo(HaveOccurred())
+				} else {
+					Expect(err).To(HaveOccurred())
+				}
+			},
+			Entry("member of an admin group is allowed",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, true),
+			Entry("admin group among other groups is allowed",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"system:authenticated", "oidc:dev-admins"}}, true),
+			Entry("member of an edit group is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-team"}}, false),
+			Entry("member of a view group is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:auditors"}}, false),
+			Entry("admin group name without the prefix is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"dev-admins"}}, false),
+			Entry("admin group name under another prefix is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"corp-sso:dev-admins"}}, false),
+			Entry("username equal to the admin group name is denied",
+				authenticationv1.UserInfo{Username: "oidc:dev-admins"}, false),
+		)
+
+		It("should match admin groups under the prefix set in the operator config", func() {
+			c = newFakeClient(nil, &corev1.ConfigMap{
+				Name:      workspace.OperatorConfigName,
+				Namespace: workspace.OperatorNamespace,
+				Data:      map[string]string{workspace.GroupPrefixKey: "corp-sso:"},
+			})
+
+			Expect(workspace.AuthorizeModification(ctx, c,
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"corp-sso:dev-admins"}}, ws)).To(Succeed())
+			Expect(workspace.AuthorizeModification(ctx, c,
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, ws)).NotTo(Succeed())
+		})
+
+		// Without the prefix the operator cannot tell whose groups match, so no
+		// group admits anyone; the other ways in still work, and a workspace
+		// with no admin group never needs the prefix at all.
+		Context("when the operator config cannot be read", func() {
+			BeforeEach(func() {
+				c = interceptor.NewClient(newFakeClient([]string{"super-admin"}).(client.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*corev1.ConfigMap); ok {
+							return fmt.Errorf("connection refused")
+						}
+						return cl.Get(ctx, key, obj, opts...)
+					},
+				})
+			})
+
+			It("should deny a member of an admin group, reporting the read error", func() {
+				err := workspace.AuthorizeModification(ctx, c,
+					authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, ws)
+				Expect(err).To(MatchError(ContainSubstring("connection refused")))
+			})
+
+			It("should still allow a user granted cluster-wide access", func() {
+				Expect(workspace.AuthorizeModification(ctx, c,
+					authenticationv1.UserInfo{Username: "super-admin"}, ws)).To(Succeed())
+			})
+
+			It("should still allow an admin member", func() {
+				Expect(workspace.AuthorizeModification(ctx, c,
+					authenticationv1.UserInfo{Username: "alice"}, ws)).To(Succeed())
+			})
+
+			It("should not read the config for a workspace without an admin group", func() {
+				ws.Spec.Groups = ws.Spec.Groups[1:]
+				err := workspace.AuthorizeModification(ctx, c,
+					authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, ws)
+				Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+			})
+		})
+
+		It("should tell a denied caller that an admin group also counts", func() {
+			err := workspace.AuthorizeModification(ctx, c,
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-team"}}, ws)
+			Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+			Expect(err).To(MatchError(ContainSubstring("group")))
+		})
 	})
 
 	Context("with empty members", func() {

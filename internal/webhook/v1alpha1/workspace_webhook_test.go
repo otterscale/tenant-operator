@@ -22,11 +22,15 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	tenantv1alpha1 "github.com/otterscale/tenant-operator/api/v1alpha1"
 	"github.com/otterscale/tenant-operator/internal/workspace"
@@ -263,4 +267,96 @@ var _ = Describe("Workspace Webhook", func() {
 		})
 	})
 
+})
+
+// newAccessReviewDenyingClient answers every SubjectAccessReview "not
+// allowed", so only the workspace's own member and group lists can authorize
+// a caller.
+func newAccessReviewDenyingClient() client.Client {
+	s := runtime.NewScheme()
+	Expect(corev1.AddToScheme(s)).To(Succeed())
+	Expect(authorizationv1.AddToScheme(s)).To(Succeed())
+
+	return fake.NewClientBuilder().
+		WithScheme(s).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*authorizationv1.SubjectAccessReview); ok {
+					return nil
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).
+		Build()
+}
+
+// newGroupAdminAdmissionContext returns a context carrying an admission
+// request from user.
+func newGroupAdminAdmissionContext(user authenticationv1.UserInfo) context.Context {
+	return admission.NewContextWithRequest(context.Background(), admission.Request{UserInfo: user})
+}
+
+var _ = Describe("Workspace Validator group admins", func() {
+	var (
+		validator WorkspaceCustomValidator
+		oldWs     *tenantv1alpha1.Workspace
+		dave      authenticationv1.UserInfo
+	)
+
+	BeforeEach(func() {
+		validator = WorkspaceCustomValidator{Reader: newNamespaceReader(), Client: newAccessReviewDenyingClient()}
+		oldWs = &tenantv1alpha1.Workspace{
+			Name: "test-workspace",
+			Spec: tenantv1alpha1.WorkspaceSpec{
+				Namespace: "test-ns",
+				Members: []tenantv1alpha1.WorkspaceMember{
+					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
+				},
+				Groups: []tenantv1alpha1.WorkspaceGroup{
+					{Name: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+				},
+			},
+		}
+		dave = authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-team"}}
+	})
+
+	It("should let a member of an admin group update and delete the workspace", func() {
+		oldWs.Spec.Groups[0].Role = tenantv1alpha1.MemberRoleAdmin
+		newWs := oldWs.DeepCopy()
+		newWs.Spec.Groups = append(newWs.Spec.Groups, tenantv1alpha1.WorkspaceGroup{
+			Name: "auditors", Role: tenantv1alpha1.MemberRoleView,
+		})
+
+		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(dave), oldWs, newWs)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = validator.ValidateDelete(newGroupAdminAdmissionContext(dave), oldWs)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	// The update is judged against the workspace as it was, so promoting one's
+	// own group and using the promotion cannot happen in one request.
+	It("should deny promoting the caller's own group to admin", func() {
+		newWs := oldWs.DeepCopy()
+		newWs.Spec.Groups[0].Role = tenantv1alpha1.MemberRoleAdmin
+
+		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(dave), oldWs, newWs)
+		Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+	})
+
+	It("should deny adding the caller's own group as admin", func() {
+		dave.Groups = []string{"oidc:dev-admins"}
+		newWs := oldWs.DeepCopy()
+		newWs.Spec.Groups = append(newWs.Spec.Groups, tenantv1alpha1.WorkspaceGroup{
+			Name: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin,
+		})
+
+		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(dave), oldWs, newWs)
+		Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+	})
+
+	It("should deny a member of an edit group deleting the workspace", func() {
+		_, err := validator.ValidateDelete(newGroupAdminAdmissionContext(dave), oldWs)
+		Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+	})
 })

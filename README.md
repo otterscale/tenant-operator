@@ -42,6 +42,7 @@ spec:
 - **Prefix**: the operator, not the user, adds the prefix. Each group becomes a `Group` subject named `<prefix><name>` in the role's RoleBinding, next to that role's members. The prefix defaults to `oidc:`, which is what the OtterScale server prepends to the groups it forwards. To change it, set the `GroupPrefix` key of the `tenant-operator-config` ConfigMap in `otterscale-system`; every workspace is re-bound when the value changes, and an empty value means the default.
 - **Existence**: the operator does not check that a group exists in the identity provider. A name nobody carries grants nothing.
 - **Admins**: a workspace still needs at least one admin in `members`; an admin group does not count.
+- **Modifying the workspace**: members of a group with the `admin` role can update and delete the workspace, as admin members can; edit and view groups cannot. The check reads the workspace as it was before the request, so nobody can make their own group admin and use it in the same request. Creating a workspace is stricter: a creator without cluster-wide access must list themselves as an admin in `members`, and belonging to an admin group is not enough.
 - Groups do not get the `user.otterscale.io/` labels that members get.
 
 ## Built With
