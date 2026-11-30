@@ -77,9 +77,10 @@ type WorkspaceMember struct {
 type WorkspaceGroup struct {
 	// The operator binds the group as the Kubernetes group GroupPrefix + Name,
 	// GroupPrefix being a tenant-operator-config key (see GroupPrefixKey in
-	// internal/workspace). MaxLength is Keycloak's limit on a client role name,
-	// which is what OtterScale uses as the group name. The trim rule matches the
-	// OtterScale server's check on the group names it accepts; it is a CEL rule
+	// internal/workspace), and adds Name itself as a group member of the
+	// workspace's Harbor project. MaxLength is Keycloak's limit on a client role
+	// name, which is what OtterScale uses as the group name. The trim rule matches
+	// the OtterScale server's check on the group names it accepts; it is a CEL rule
 	// rather than a Pattern because clients may evaluate Patterns with a regex
 	// dialect lacking Unicode whitespace classes, and its cost is what makes
 	// Groups need a MaxItems.

@@ -136,7 +136,7 @@ func ReconcileHarbor(
 	}
 
 	// Service accounts are excluded — they have no Harbor user identity.
-	harborMembers := make([]harbor.ProjectMember, 0, len(w.Spec.Members))
+	harborMembers := make([]harbor.ProjectMember, 0, len(w.Spec.Members)+len(w.Spec.Groups))
 	for _, m := range w.Spec.Members {
 		if m.ServiceAccount {
 			continue
@@ -147,6 +147,15 @@ func ReconcileHarbor(
 			Kind:   harbor.MemberUser,
 			Name:   m.Subject,
 			RoleID: harborRoleID(m.Role),
+		})
+	}
+	for _, g := range w.Spec.Groups {
+		harborMembers = append(harborMembers, harbor.ProjectMember{
+			// Harbor reads groups from a token claim that carries the bare name,
+			// so the RBAC group prefix does not apply here.
+			Kind:   harbor.MemberGroup,
+			Name:   g.Name,
+			RoleID: harborRoleID(g.Role),
 		})
 	}
 	missingMembers, err := harborClient.ReconcileProjectMembers(ctx, projectName, harborMembers)

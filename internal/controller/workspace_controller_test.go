@@ -648,6 +648,46 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleView)).To(ConsistOf(
 					userSubject(reporterSA), groupSubject("oidc:auditors")))
 			})
+
+			It("should keep the ServiceAccount member out of Harbor", func() {
+				fullyReconcile()
+
+				Expect(harborFake.desiredMembers).NotTo(ContainElement(
+					HaveField("Name", reporterSA)))
+			})
+		})
+
+		Context("in Harbor", func() {
+			// Harbor matches a group member against the token's groups claim,
+			// which carries the bare client role name, so no prefix is added.
+			It("should add each group as a group member under its own name", func() {
+				fullyReconcile()
+
+				Expect(harborFake.desiredMembers).To(ConsistOf(
+					harbor.ProjectMember{Kind: harbor.MemberUser, Name: adminUser, RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: adminGroup, RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
+				))
+			})
+
+			It("should follow a group's new role and its removal", func() {
+				fullyReconcile()
+
+				fetchResource(workspace, resourceName, "")
+				workspace.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+					{Name: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
+					{Name: editGroup, Role: tenantv1alpha1.MemberRoleView},
+				}
+				Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
+				executeReconcile()
+
+				Expect(harborFake.desiredMembers).To(ConsistOf(
+					harbor.ProjectMember{Kind: harbor.MemberUser, Name: adminUser, RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: adminGroup, RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleGuest},
+				))
+			})
 		})
 
 		Context("with GroupPrefix set in the global config", func() {
