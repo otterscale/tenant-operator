@@ -18,13 +18,16 @@ package harbor
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -54,10 +57,12 @@ type Client interface {
 	// and groups alike, to match desired: adding, re-roling and removing as
 	// needed.
 	//
-	// Users Harbor does not have yet (404 on add) are skipped and returned in
-	// missingUsers for a later retry, without aborting the rest of the loop. An
-	// error means an unrecoverable failure.
-	ReconcileProjectMembers(ctx context.Context, projectName string, desired []ProjectMember) (missingUsers []string, err error)
+	// A member that cannot be brought in line does not abort the rest of the
+	// loop: users Harbor does not have yet (404 on add) come back in
+	// MissingUsers, and members whose add, re-role or removal failed in Failed,
+	// both for a later retry. An error means the membership could not be read,
+	// so nothing was synced.
+	ReconcileProjectMembers(ctx context.Context, projectName string, desired []ProjectMember) (MemberSync, error)
 
 	// EnsureRobot ensures the project's robot account exists.
 	//
@@ -95,6 +100,23 @@ type ProjectMember struct {
 	// Name is a user's username or a group's name.
 	Name   string
 	RoleID int
+}
+
+// MemberSync reports the members a sync left out of line; every other member
+// was synced.
+type MemberSync struct {
+	// MissingUsers are the users Harbor has no account for yet. Harbor creates
+	// one on the user's first OIDC login.
+	MissingUsers []string
+	// Failed are the members whose add, re-role or removal Harbor did not
+	// accept.
+	Failed []MemberFailure
+}
+
+// MemberFailure is a member a sync could not bring in line, and why.
+type MemberFailure struct {
+	Member ProjectMember
+	Err    error
 }
 
 // RobotCredentials holds the credentials returned by Harbor for a robot account.
@@ -158,12 +180,12 @@ type existingMember struct {
 	Name   string     `json:"entity_name"`
 }
 
-func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName string, desired []ProjectMember) ([]string, error) {
+func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName string, desired []ProjectMember) (MemberSync, error) {
 	basePath := fmt.Sprintf("/api/v2.0/projects/%s/members", projectName)
 
 	existing, err := c.listProjectMembers(ctx, basePath)
 	if err != nil {
-		return nil, err
+		return MemberSync{}, err
 	}
 
 	// Members are removed from this lookup as they are found in desired; whatever
@@ -173,35 +195,43 @@ func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName st
 		existingByKey[memberKey{m.Kind, m.Name}] = m
 	}
 
-	var missing []string
+	var result MemberSync
+	fail := func(member ProjectMember, err error) {
+		result.Failed = append(result.Failed, MemberFailure{Member: member, Err: err})
+	}
 
 	for _, d := range desired {
 		key := memberKey{d.Kind, d.Name}
 		if cur, ok := existingByKey[key]; ok {
+			delete(existingByKey, key)
 			if cur.RoleID != d.RoleID {
 				if err := c.updateProjectMember(ctx, basePath, cur.ID, d.RoleID); err != nil {
-					return nil, fmt.Errorf("updating %s: %w", d, err)
+					fail(d, fmt.Errorf("updating %s: %w", d, err))
 				}
 			}
-			delete(existingByKey, key)
-		} else {
-			if err := c.addProjectMember(ctx, basePath, d); err != nil {
-				if errors.Is(err, ErrUserNotFound) {
-					missing = append(missing, d.Name)
-					continue
-				}
-				return nil, fmt.Errorf("adding %s: %w", d, err)
+			continue
+		}
+		if err := c.addProjectMember(ctx, basePath, d); err != nil {
+			if errors.Is(err, ErrUserNotFound) {
+				result.MissingUsers = append(result.MissingUsers, d.Name)
+				continue
 			}
+			fail(d, fmt.Errorf("adding %s: %w", d, err))
 		}
 	}
 
-	for _, cur := range existingByKey {
+	// Removed in a fixed order, so repeated failures read the same each time.
+	unwanted := slices.SortedFunc(maps.Values(existingByKey), func(a, b existingMember) int {
+		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Name, b.Name))
+	})
+	for _, cur := range unwanted {
+		member := ProjectMember{Kind: cur.Kind, Name: cur.Name, RoleID: cur.RoleID}
 		if err := c.deleteProjectMember(ctx, basePath, cur.ID); err != nil {
-			return nil, fmt.Errorf("removing %s: %w", ProjectMember{Kind: cur.Kind, Name: cur.Name}, err)
+			fail(member, fmt.Errorf("removing %s: %w", member, err))
 		}
 	}
 
-	return missing, nil
+	return result, nil
 }
 
 // memberKey identifies a project member the way Harbor does.

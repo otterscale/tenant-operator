@@ -688,6 +688,41 @@ var _ = Describe("Workspace Controller", func() {
 					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleGuest},
 				))
 			})
+
+			// The client syncs every other member past one Harbor rejects; the
+			// workspace must likewise reconcile on, so access granted or revoked in
+			// the cluster does not wait on Harbor.
+			It("should reconcile past a group Harbor rejects, name it on Ready, and recover on retry", func() {
+				rejected := harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper}
+				harborFake.failedMembers = []harbor.MemberFailure{{
+					Member: rejected,
+					Err:    goerrors.New(`adding group "dev-team": adding project member: unexpected status 500`),
+				}}
+
+				nsName := types.NamespacedName{Name: resourceName}
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nsName})
+				Expect(err).To(HaveOccurred(), "the failure goes back to controller-runtime for a retry")
+
+				By("Still binding the groups in the cluster")
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
+					groupSubject("oidc:dev-team")))
+
+				fetchResource(workspace, resourceName, "")
+				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
+				Expect(readyCond).NotTo(BeNil())
+				Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
+				Expect(readyCond.Message).To(ContainSubstring(`group "dev-team"`))
+
+				By("Retrying once Harbor accepts the group")
+				harborFake.failedMembers = nil
+				executeReconcile()
+
+				fetchResource(workspace, resourceName, "")
+				readyCond = apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
+				Expect(readyCond).NotTo(BeNil())
+				Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
+			})
 		})
 
 		Context("with GroupPrefix set in the global config", func() {

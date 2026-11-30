@@ -300,7 +300,7 @@ func TestReconcileProjectMembers_SkipsMissingUser(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL, "admin", "password")
-	missing, err := c.ReconcileProjectMembers(context.Background(), "test-project", []ProjectMember{
+	result, err := c.ReconcileProjectMembers(context.Background(), "test-project", []ProjectMember{
 		{Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
 		{Kind: MemberUser, Name: "ghost", RoleID: RoleDeveloper},
 		{Kind: MemberUser, Name: "bob", RoleID: RoleDeveloper},
@@ -308,8 +308,8 @@ func TestReconcileProjectMembers_SkipsMissingUser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReconcileProjectMembers should skip 404, got error: %v", err)
 	}
-	if len(missing) != 1 || missing[0] != "ghost" {
-		t.Errorf("expected missing=[ghost], got %v", missing)
+	if missing := result.MissingUsers; len(missing) != 1 || missing[0] != "ghost" {
+		t.Errorf("expected missing=[ghost], got %v", result.MissingUsers)
 	}
 	if len(addedUsernames) != 2 {
 		t.Errorf("expected alice and bob added, got %v", addedUsernames)
@@ -652,23 +652,61 @@ func TestReconcileProjectMembers_AddsUserByUsername(t *testing.T) {
 	}
 }
 
-// Only users wait for a first login; a failed group add is an error, and it
-// names the group so the workspace status can tell which entry is not synced.
-func TestReconcileProjectMembers_GroupAddFailureNamesTheGroup(t *testing.T) {
-	fake := newFakeHarborMembers(t)
+// One member Harbor will not take must not hold up the others: stopping at it
+// would leave members removed from the workspace in the project, still able to
+// pull. The failure comes back naming the member, for the workspace status.
+func TestReconcileProjectMembers_FailedAddLeavesTheRestSynced(t *testing.T) {
+	fake := newFakeHarborMembers(t,
+		existingMember{ID: 1, Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
+		existingMember{ID: 2, Kind: MemberUser, Name: "removed-user", RoleID: RoleDeveloper},
+		existingMember{ID: 3, Kind: MemberGroup, Name: "added-by-hand", RoleID: RoleDeveloper},
+	)
+	// dev-team comes before ops and bob in desired, and removals come after the
+	// adds, so a sync that stopped at it would skip all of them.
 	fake.failGroupAdd = "dev-team"
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 
+	failing := ProjectMember{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper}
+	synced := []ProjectMember{
+		{Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
+		{Kind: MemberGroup, Name: "ops", RoleID: RoleGuest},
+		{Kind: MemberUser, Name: "bob", RoleID: RoleDeveloper},
+	}
+	c := NewClient(srv.URL, "admin", "password")
+	result, err := c.ReconcileProjectMembers(context.Background(), "test-project",
+		[]ProjectMember{synced[0], failing, synced[1], synced[2]})
+	if err != nil {
+		t.Fatalf("a failed member should not fail the sync, got: %v", err)
+	}
+
+	fake.assertMembers(synced...)
+	if len(result.Failed) != 1 || result.Failed[0].Member != failing {
+		t.Fatalf("Failed = %v, want only %v", result.Failed, failing)
+	}
+	if msg := result.Failed[0].Err.Error(); !strings.Contains(msg, "500") {
+		t.Errorf("failure = %q, want Harbor's answer in it", msg)
+	}
+}
+
+// Without the member list nothing can be compared, so that is the one failure
+// that fails the whole sync.
+func TestReconcileProjectMembers_ListFailureIsAnError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == membersPath {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+	}))
+	defer srv.Close()
+
 	c := NewClient(srv.URL, "admin", "password")
 	_, err := c.ReconcileProjectMembers(context.Background(), "test-project", []ProjectMember{
-		{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper},
+		{Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
 	})
 	if err == nil {
-		t.Fatal("a failed group add should be an error")
-	}
-	if !strings.Contains(err.Error(), `group "dev-team"`) {
-		t.Errorf("error = %q, want it to name group \"dev-team\"", err)
+		t.Fatal("a failed member list should be an error")
 	}
 }
 
