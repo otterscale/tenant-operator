@@ -438,7 +438,7 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 	for _, role := range tenantv1alpha1.AllMemberRoles() {
 		if rolesInUse[role] {
 			newStatus.RoleBindingRefs = append(newStatus.RoleBindingRefs, tenantv1alpha1.ResourceReference{
-				Name:      workspace.RoleBindingName + "-" + string(role),
+				Name:      workspace.WorkspaceRoleBindingName(role),
 				Namespace: w.Spec.Namespace,
 			})
 		}

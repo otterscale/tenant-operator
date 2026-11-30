@@ -142,7 +142,7 @@ var _ = Describe("Workspace Controller", func() {
 
 			By("Verifying the Admin RoleBinding")
 			var rb rbacv1.RoleBinding
-			fetchResource(&rb, ws.RoleBindingName+"-admin", namespaceName)
+			fetchResource(&rb, ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleAdmin), namespaceName)
 			Expect(rb.Subjects).To(ContainElement(WithTransform(func(s rbacv1.Subject) string { return s.Name }, Equal(adminUser))))
 
 			By("Verifying the deployer ServiceAccount and its namespaced admin RoleBinding")
@@ -517,7 +517,7 @@ var _ = Describe("Workspace Controller", func() {
 
 			By("Checking View RoleBinding")
 			var viewBinding rbacv1.RoleBinding
-			fetchResource(&viewBinding, ws.RoleBindingName+"-view", namespaceName)
+			fetchResource(&viewBinding, ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleView), namespaceName)
 			Expect(viewBinding.Subjects).To(ContainElement(WithTransform(func(s rbacv1.Subject) string { return s.Name }, Equal(viewUser))))
 
 			By("Removing View Member")
@@ -530,7 +530,7 @@ var _ = Describe("Workspace Controller", func() {
 			fullyReconcile()
 
 			By("Verifying View RoleBinding is gone")
-			Expect(errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: ws.RoleBindingName + "-view", Namespace: namespaceName}, &viewBinding))).To(BeTrue())
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleView), Namespace: namespaceName}, &viewBinding))).To(BeTrue())
 		})
 	})
 
@@ -578,6 +578,14 @@ var _ = Describe("Workspace Controller", func() {
 			refs := []metav1.OwnerReference{{UID: uid}}
 			Expect(ws.IsOwned(refs, uid)).To(BeTrue())
 			Expect(ws.IsOwned(refs, "other")).To(BeFalse())
+		})
+
+		// Existing clusters already hold RoleBindings under these names; a new
+		// name would leave the old binding behind, still granting the role.
+		It("should keep the role RoleBinding names stable", func() {
+			Expect(ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleAdmin)).To(Equal("workspace-role-binding-admin"))
+			Expect(ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleEdit)).To(Equal("workspace-role-binding-edit"))
+			Expect(ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleView)).To(Equal("workspace-role-binding-view"))
 		})
 	})
 })

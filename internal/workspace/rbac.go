@@ -49,7 +49,7 @@ func ReconcileRoleBindings(ctx context.Context, c client.Client, scheme *runtime
 // the role has none.
 func reconcileRoleBinding(ctx context.Context, c client.Client, scheme *runtime.Scheme, w *tenantv1alpha1.Workspace, version string, role tenantv1alpha1.MemberRole, members []tenantv1alpha1.WorkspaceMember) error {
 	binding := &rbacv1.RoleBinding{
-		Name:      RoleBindingName + "-" + string(role),
+		Name:      WorkspaceRoleBindingName(role),
 		Namespace: w.Spec.Namespace,
 	}
 
