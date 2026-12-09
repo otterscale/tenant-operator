@@ -32,7 +32,7 @@ import (
 type fakeHarborClient struct {
 	// missingUsers drives the HarborMembersPending path.
 	missingUsers []string
-	// failedMembers are reported as members Harbor did not accept, driving the
+	// failedMembers are reported as members whose sync failed, driving the
 	// HarborMembersFailed path.
 	failedMembers []harbor.MemberFailure
 	// robotExists makes EnsureRobot report the robot as pre-existing, so it

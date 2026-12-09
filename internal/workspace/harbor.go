@@ -116,8 +116,8 @@ func IsOperatorSecret(obj client.Object) bool {
 // Secret and default ServiceAccount imagePullSecrets are configured.
 //
 // Returns the members the sync left out of line: users Harbor has no account
-// for yet, and members Harbor did not accept. The rest of reconcile completes
-// normally; the caller reports them and retries.
+// for yet, and members whose add, re-role or removal failed. The rest of
+// reconcile completes normally; the caller reports them and retries.
 func ReconcileHarbor(
 	ctx context.Context,
 	c client.Client,

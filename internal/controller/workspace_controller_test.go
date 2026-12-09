@@ -755,6 +755,31 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(note).To(ContainSubstring(`adding group "dev-team": adding project member: unexpected status 500`))
 			})
 
+			// A member whose removal failed is no longer in the spec and still
+			// gets into the project: the opposite of a member not added yet, so
+			// the two must not read alike.
+			It("should say that a member whose removal failed still has access", func() {
+				harborFake.failedMembers = []harbor.MemberFailure{{
+					Operation: harbor.OperationAdd,
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
+					Err:       goerrors.New(`adding group "dev-team": adding project member: unexpected status 500`),
+				}, {
+					Operation: harbor.OperationRemove,
+					Member:    harbor.ProjectMember{Kind: harbor.MemberUser, Name: "left-the-team", RoleID: harbor.RoleDeveloper},
+					Err:       goerrors.New(`removing user "left-the-team": removing project member: unexpected status 500`),
+				}}
+
+				reconcileExpectingFailure()
+
+				fetchResource(workspace, resourceName, "")
+				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
+				Expect(readyCond).NotTo(BeNil())
+				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
+				Expect(readyCond.Message).To(Equal(
+					`Failed to add or re-role these Harbor project members, retrying: group "dev-team". ` +
+						`Failed to remove these Harbor project members, they still have access, retrying: user "left-the-team"`))
+			})
+
 			// The API server rejects an event whose note is over 1024 bytes
 			// ("can have at most 1024 characters", measured on the envtest API
 			// server), and a rejected event is lost. Each Harbor answer can be

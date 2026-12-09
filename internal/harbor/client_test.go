@@ -339,6 +339,9 @@ type fakeHarborMembers struct {
 	nextID  int
 	// failGroupAdd names a group whose add Harbor answers with a 500.
 	failGroupAdd string
+	// failUpdate and failRemove name a member whose re-role, or removal, Harbor
+	// answers with a 500.
+	failUpdate, failRemove string
 	// listPages counts member list requests, so a test can tell the pages were
 	// actually walked.
 	listPages int
@@ -440,8 +443,7 @@ func (f *fakeHarborMembers) add(w http.ResponseWriter, r *http.Request) {
 		}
 		added = existingMember{Kind: MemberGroup, Name: body.MemberGroup.GroupName}
 		if added.Name == f.failGroupAdd {
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"errors":[{"code":"UNKNOWN","message":"internal error"}]}`))
+			f.internalError(w)
 			return
 		}
 	default:
@@ -459,6 +461,12 @@ func (f *fakeHarborMembers) add(w http.ResponseWriter, r *http.Request) {
 	added.ID, added.RoleID = f.nextID, body.RoleID
 	f.members = append(f.members, added)
 	w.WriteHeader(http.StatusCreated)
+}
+
+// internalError answers the way Harbor does for a failure of its own.
+func (f *fakeHarborMembers) internalError(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusInternalServerError)
+	_, _ = w.Write([]byte(`{"errors":[{"code":"UNKNOWN","message":"internal error"}]}`))
 }
 
 // memberIndex finds the member a per-member request addresses. The client only
@@ -488,6 +496,10 @@ func (f *fakeHarborMembers) update(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	if f.members[i].Name == f.failUpdate {
+		f.internalError(w)
+		return
+	}
 	f.members[i].RoleID = body.RoleID
 	w.WriteHeader(http.StatusOK)
 }
@@ -495,6 +507,10 @@ func (f *fakeHarborMembers) update(w http.ResponseWriter, r *http.Request) {
 func (f *fakeHarborMembers) remove(w http.ResponseWriter, r *http.Request) {
 	i := f.memberIndex(w, r)
 	if i < 0 {
+		return
+	}
+	if f.members[i].Name == f.failRemove {
+		f.internalError(w)
 		return
 	}
 	f.members = slices.Delete(f.members, i, i+1)
@@ -686,6 +702,51 @@ func TestReconcileProjectMembers_FailedAddLeavesTheRestSynced(t *testing.T) {
 	}
 	if msg := result.Failed[0].Err.Error(); !strings.Contains(msg, "500") {
 		t.Errorf("failure = %q, want Harbor's answer in it", msg)
+	}
+}
+
+// What a failure means for access depends on what was being done: a member not
+// added has none, one not re-roled keeps its old role, and one not removed
+// still gets in. The failure says which, so the workspace status can too.
+func TestReconcileProjectMembers_FailureNamesItsOperation(t *testing.T) {
+	fake := newFakeHarborMembers(t,
+		existingMember{ID: 1, Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
+		existingMember{ID: 2, Kind: MemberUser, Name: "left-the-team", RoleID: RoleDeveloper},
+		existingMember{ID: 3, Kind: MemberGroup, Name: "ops", RoleID: RoleGuest},
+	)
+	fake.failGroupAdd = "dev-team"
+	fake.failUpdate = "ops"
+	fake.failRemove = "left-the-team"
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "admin", "password")
+	result, err := c.ReconcileProjectMembers(context.Background(), "test-project", []ProjectMember{
+		{Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
+		{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper},
+		{Kind: MemberGroup, Name: "ops", RoleID: RoleDeveloper},
+	})
+	if err != nil {
+		t.Fatalf("a failed member should not fail the sync, got: %v", err)
+	}
+
+	type failed struct {
+		Operation MemberOperation
+		Member    ProjectMember
+	}
+	// A failed re-role names the role that was wanted; a failed removal the
+	// role the member still holds.
+	want := []failed{
+		{OperationAdd, ProjectMember{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper}},
+		{OperationReRole, ProjectMember{Kind: MemberGroup, Name: "ops", RoleID: RoleDeveloper}},
+		{OperationRemove, ProjectMember{Kind: MemberUser, Name: "left-the-team", RoleID: RoleDeveloper}},
+	}
+	var got []failed
+	for _, f := range result.Failed {
+		got = append(got, failed{f.Operation, f.Member})
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("Failed = %+v, want %+v", got, want)
 	}
 }
 

@@ -108,13 +108,28 @@ type MemberSync struct {
 	// MissingUsers are the users Harbor has no account for yet. Harbor creates
 	// one on the user's first OIDC login.
 	MissingUsers []string
-	// Failed are the members whose add, re-role or removal Harbor did not
-	// accept.
+	// Failed are the members whose add, re-role or removal failed: Harbor
+	// refused it, the request got no answer, or the client could not build it.
 	Failed []MemberFailure
 }
 
+// MemberOperation is what a sync does to bring one member in line.
+type MemberOperation string
+
+const (
+	OperationAdd    MemberOperation = "add"
+	OperationReRole MemberOperation = "re-role"
+	OperationRemove MemberOperation = "remove"
+)
+
 // MemberFailure is a member a sync could not bring in line, and why.
 type MemberFailure struct {
+	// Operation tells what the failure leaves behind: a member not added has
+	// no access, one not re-roled keeps its old role, and one not removed
+	// still has the access it had.
+	Operation MemberOperation
+	// Member carries the desired role, except for a failed removal: there it
+	// is the role the member still holds.
 	Member ProjectMember
 	Err    error
 }
@@ -196,8 +211,8 @@ func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName st
 	}
 
 	var result MemberSync
-	fail := func(member ProjectMember, err error) {
-		result.Failed = append(result.Failed, MemberFailure{Member: member, Err: err})
+	fail := func(operation MemberOperation, member ProjectMember, err error) {
+		result.Failed = append(result.Failed, MemberFailure{Operation: operation, Member: member, Err: err})
 	}
 
 	for _, d := range desired {
@@ -206,7 +221,7 @@ func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName st
 			delete(existingByKey, key)
 			if cur.RoleID != d.RoleID {
 				if err := c.updateProjectMember(ctx, basePath, cur.ID, d.RoleID); err != nil {
-					fail(d, fmt.Errorf("updating %s: %w", d, err))
+					fail(OperationReRole, d, fmt.Errorf("updating %s: %w", d, err))
 				}
 			}
 			continue
@@ -216,7 +231,7 @@ func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName st
 				result.MissingUsers = append(result.MissingUsers, d.Name)
 				continue
 			}
-			fail(d, fmt.Errorf("adding %s: %w", d, err))
+			fail(OperationAdd, d, fmt.Errorf("adding %s: %w", d, err))
 		}
 	}
 
@@ -227,7 +242,7 @@ func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName st
 	for _, cur := range unwanted {
 		member := ProjectMember{Kind: cur.Kind, Name: cur.Name, RoleID: cur.RoleID}
 		if err := c.deleteProjectMember(ctx, basePath, cur.ID); err != nil {
-			fail(member, fmt.Errorf("removing %s: %w", member, err))
+			fail(OperationRemove, member, fmt.Errorf("removing %s: %w", member, err))
 		}
 	}
 

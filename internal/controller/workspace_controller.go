@@ -446,7 +446,7 @@ func (r *WorkspaceReconciler) allWorkspaceRequests(ctx context.Context) []reconc
 
 // updateStatus computes the status from the observed state and patches it.
 // Harbor members left out of line set Ready=False so the partial state is
-// visible to users: HarborMembersFailed when Harbor did not accept some, else
+// visible to users: HarborMembersFailed when the sync of some failed, else
 // HarborMembersPending when some users have no Harbor account yet.
 func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha1.Workspace, harborMembers harbor.MemberSync) error {
 	newStatus := w.Status.DeepCopy()
@@ -523,16 +523,9 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 	}
 	switch {
 	case len(harborMembers.Failed) > 0:
-		// Only the names go here; Harbor's answers are in the reconcile error
-		// logged for the retry.
-		failed := make([]string, 0, len(harborMembers.Failed))
-		for _, f := range harborMembers.Failed {
-			failed = append(failed, f.Member.String())
-		}
 		readyCondition.Status = metav1.ConditionFalse
 		readyCondition.Reason = reasonHarborMembersFailed
-		readyCondition.Message = fmt.Sprintf("Harbor did not accept these members, retrying: %s",
-			strings.Join(failed, ", "))
+		readyCondition.Message = failedHarborMembersMessage(harborMembers.Failed)
 		if pending != "" {
 			readyCondition.Message += ". " + pending
 		}
@@ -565,4 +558,35 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 	}
 
 	return nil
+}
+
+// failedHarborMembersMessage names, for the Ready condition, the members whose
+// sync failed. Only the names go here; what went wrong is in the Warning event
+// and in the reconcile error logged for the retry.
+//
+// Removals are told apart because they mean the opposite for access: a member
+// not added or not re-roled lacks access the spec grants, while one not removed
+// keeps access the spec no longer grants.
+func failedHarborMembersMessage(failures []harbor.MemberFailure) string {
+	notSynced := make([]string, 0, len(failures))
+	notRemoved := make([]string, 0, len(failures))
+	for _, f := range failures {
+		if f.Operation == harbor.OperationRemove {
+			notRemoved = append(notRemoved, f.Member.String())
+		} else {
+			notSynced = append(notSynced, f.Member.String())
+		}
+	}
+
+	var sentences []string
+	if len(notSynced) > 0 {
+		sentences = append(sentences,
+			"Failed to add or re-role these Harbor project members, retrying: "+strings.Join(notSynced, ", "))
+	}
+	if len(notRemoved) > 0 {
+		sentences = append(sentences,
+			"Failed to remove these Harbor project members, they still have access, retrying: "+
+				strings.Join(notRemoved, ", "))
+	}
+	return strings.Join(sentences, ". ")
 }
