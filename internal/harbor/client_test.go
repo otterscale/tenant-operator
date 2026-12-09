@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -769,6 +770,241 @@ func TestReconcileProjectMembers_ListFailureIsAnError(t *testing.T) {
 	if err == nil {
 		t.Fatal("a failed member list should be an error")
 	}
+}
+
+// harborMemberListPage is one page of a project's members as Harbor v2.15.4
+// writes it: the fields of ProjectMemberEntity in api/v2.0/swagger.yaml, filled
+// in by toProjectMemberResp in src/server/v2.0/handler/member.go. It is written
+// out rather than encoded from the client's own struct, so the field names the
+// client reads are checked against Harbor's. A user and a group share the name
+// ops, so only entity_type tells them apart.
+const harborMemberListPage = `[
+	{"entity_id":7,"entity_name":"ops","entity_type":"u","id":1,"project_id":4,"role_id":2,"role_name":"developer"},
+	{"entity_id":5,"entity_name":"ops","entity_type":"g","id":2,"project_id":4,"role_id":3,"role_name":"guest"}
+]`
+
+// A member read under the wrong field name looks absent or differently roled,
+// and would be added, re-roled or removed on every sync.
+func TestReconcileProjectMembers_ReadsHarborsMemberFields(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == membersPath {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, harborMemberListPage)
+			return
+		}
+		t.Errorf("unexpected request: %s %s (the members already match)", r.Method, r.URL)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "admin", "password")
+	result, err := c.ReconcileProjectMembers(context.Background(), "test-project", []ProjectMember{
+		{Kind: MemberUser, Name: "ops", RoleID: 2},
+		{Kind: MemberGroup, Name: "ops", RoleID: 3},
+	})
+	if err != nil {
+		t.Fatalf("ReconcileProjectMembers returned error: %v", err)
+	}
+	if len(result.MissingUsers) != 0 || len(result.Failed) != 0 {
+		t.Errorf("sync left members out of line: %+v", result)
+	}
+}
+
+// A member is re-roled at the id Harbor listed it under.
+func TestReconcileProjectMembers_ReRolesAtHarborsMemberID(t *testing.T) {
+	var updatedRoleIDs []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == membersPath {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, harborMemberListPage)
+			return
+		}
+		// The group ops is listed with id 2.
+		if r.Method == http.MethodPut && r.URL.Path == membersPath+"/2" {
+			var body struct {
+				RoleID int `json:"role_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decoding role body: %v", err)
+			}
+			updatedRoleIDs = append(updatedRoleIDs, body.RoleID)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "admin", "password")
+	_, err := c.ReconcileProjectMembers(context.Background(), "test-project", []ProjectMember{
+		{Kind: MemberUser, Name: "ops", RoleID: 2},
+		{Kind: MemberGroup, Name: "ops", RoleID: 1},
+	})
+	if err != nil {
+		t.Fatalf("ReconcileProjectMembers returned error: %v", err)
+	}
+	if len(updatedRoleIDs) != 1 || updatedRoleIDs[0] != 1 {
+		t.Errorf("re-roled member 2 to %v, want one update to role 1", updatedRoleIDs)
+	}
+}
+
+// The request for a group, written out as Harbor reads it: member_group is a
+// UserGroup, whose group_type is 3 for an OIDC group (api/v2.0/swagger.yaml and
+// OIDCGroupType in src/common/const.go, both at v2.15.4). The body is compared
+// field by field, so the order the client writes the keys in does not matter.
+func TestReconcileProjectMembers_AddsGroupByNameAndOIDCType(t *testing.T) {
+	var bodies []any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == membersPath {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == membersPath {
+			var body any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decoding member body: %v", err)
+			}
+			bodies = append(bodies, body)
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "admin", "password")
+	_, err := c.ReconcileProjectMembers(context.Background(), "test-project", []ProjectMember{
+		{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper},
+	})
+	if err != nil {
+		t.Fatalf("ReconcileProjectMembers returned error: %v", err)
+	}
+
+	const wantBody = `{"member_group":{"group_name":"dev-team","group_type":3},"role_id":2}`
+	var want any
+	if err := json.Unmarshal([]byte(wantBody), &want); err != nil {
+		t.Fatalf("decoding the expected body: %v", err)
+	}
+	if len(bodies) != 1 || !reflect.DeepEqual(bodies[0], want) {
+		t.Errorf("add bodies = %v, want [%s]", bodies, wantBody)
+	}
+}
+
+// harborMemberRequestsFailing passes requests on to harbor, except the ones
+// failing picks: those never reach it and get the 500 Harbor v2.15.4 answers
+// with whenever it has no better status for an error, the cause left out
+// (SendError in src/lib/http/error.go).
+func harborMemberRequestsFailing(harbor http.Handler, failing func(*http.Request) bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !failing(r) {
+			harbor.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"errors":[{"code":"UNKNOWN","message":"internal server error"}]}`+"\n")
+	})
+}
+
+// A re-role or a removal Harbor will not take must not hold up the others
+// either: the failing ones come first in their loops here, so a sync that
+// stopped at one would leave the later re-role, the add and the later removal
+// undone. Both come back as failed, for the workspace status.
+func TestReconcileProjectMembers_FailedReRoleAndRemovalLeaveTheRestSynced(t *testing.T) {
+	fake := newFakeHarborMembers(t,
+		existingMember{ID: 1, Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
+		existingMember{ID: 2, Kind: MemberUser, Name: "bob", RoleID: RoleDeveloper},
+		existingMember{ID: 3, Kind: MemberGroup, Name: "dev-team", RoleID: RoleGuest},
+		existingMember{ID: 4, Kind: MemberGroup, Name: "added-by-hand", RoleID: RoleDeveloper},
+		existingMember{ID: 5, Kind: MemberUser, Name: "removed-user", RoleID: RoleDeveloper},
+	)
+	srv := httptest.NewServer(harborMemberRequestsFailing(fake, func(r *http.Request) bool {
+		reRoleOfBob := r.Method == http.MethodPut && r.URL.Path == membersPath+"/2"
+		removalOfAddedByHand := r.Method == http.MethodDelete && r.URL.Path == membersPath+"/4"
+		return reRoleOfBob || removalOfAddedByHand
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "admin", "password")
+	result, err := c.ReconcileProjectMembers(context.Background(), "test-project", []ProjectMember{
+		{Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
+		{Kind: MemberUser, Name: "bob", RoleID: RoleGuest},
+		{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper},
+		{Kind: MemberUser, Name: "carol", RoleID: RoleDeveloper},
+	})
+	if err != nil {
+		t.Fatalf("a failed member should not fail the sync, got: %v", err)
+	}
+
+	// bob keeps his old role and added-by-hand stays; everyone else is as
+	// desired.
+	fake.assertMembers(
+		ProjectMember{Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
+		ProjectMember{Kind: MemberUser, Name: "bob", RoleID: RoleDeveloper},
+		ProjectMember{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper},
+		ProjectMember{Kind: MemberUser, Name: "carol", RoleID: RoleDeveloper},
+		ProjectMember{Kind: MemberGroup, Name: "added-by-hand", RoleID: RoleDeveloper},
+	)
+	assertFailedMembers(t, result,
+		memberKey{MemberUser, "bob"}, memberKey{MemberGroup, "added-by-hand"})
+	if len(result.MissingUsers) != 0 {
+		t.Errorf("MissingUsers = %v, want none", result.MissingUsers)
+	}
+}
+
+// assertFailedMembers fails the test unless sync reports exactly want as
+// failed. Members are told apart by kind and name, the part of a failure that
+// says which member to look at.
+func assertFailedMembers(t *testing.T, sync MemberSync, want ...memberKey) {
+	t.Helper()
+	got := make([]memberKey, 0, len(sync.Failed))
+	for _, failure := range sync.Failed {
+		got = append(got, memberKey{failure.Member.Kind, failure.Member.Name})
+	}
+	if len(got) != len(want) {
+		t.Errorf("failed members = %v, want %v", got, want)
+		return
+	}
+	for _, key := range want {
+		if !slices.Contains(got, key) {
+			t.Errorf("failed members = %v, want %v", got, want)
+			return
+		}
+	}
+}
+
+// Harbor creates a group on the spot, so a 404 on adding one does not mean
+// "not provisioned yet" as it does for a user: reported as a missing user it
+// would be retried forever without an error. The 404 Harbor v2.15.4 does give
+// to a group add is for a project that is gone (GetByName in
+// src/pkg/project/dao/dao.go, reached from Create in
+// src/controller/member/controller.go).
+func TestReconcileProjectMembers_GroupAddNotFoundIsAFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == membersPath {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == membersPath {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"errors":[{"code":"NOT_FOUND","message":"project test-project not found"}]}`+"\n")
+			return
+		}
+		t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "admin", "password")
+	result, err := c.ReconcileProjectMembers(context.Background(), "test-project", []ProjectMember{
+		{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper},
+	})
+	if err != nil {
+		t.Fatalf("a failed member should not fail the sync, got: %v", err)
+	}
+	if len(result.MissingUsers) != 0 {
+		t.Errorf("MissingUsers = %v, want none: a group is not a user awaiting first login", result.MissingUsers)
+	}
+	assertFailedMembers(t, result, memberKey{MemberGroup, "dev-team"})
 }
 
 // --- EnsureRobot / RefreshRobotSecret tests ---
