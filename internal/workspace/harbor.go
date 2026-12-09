@@ -166,6 +166,12 @@ func ReconcileHarbor(
 		logger.Info("Some Harbor users do not exist yet; skipping and will retry on next reconcile",
 			"missing", memberSync.MissingUsers)
 	}
+	// Logged here as well as reported by the caller: when a later step of this
+	// pass fails, the sync result is dropped with it.
+	for _, f := range memberSync.Failed {
+		logger.Error(f.Err, "Failed to sync Harbor project member; will retry on next reconcile",
+			"operation", string(f.Operation), "member", f.Member.String())
+	}
 
 	creds, err := harborClient.EnsureRobot(ctx, projectName, robotName)
 	if err != nil {
