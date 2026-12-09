@@ -170,6 +170,12 @@ func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv
 	if err := workspace.ReconcileNamespace(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
 		return harbor.MemberSync{}, err
 	}
+	// Ahead of everything that needs Harbor: a group or member taken out of the
+	// spec must lose its access in the namespace while Harbor is down, rejects
+	// the credentials, or has no credentials Secret yet.
+	if err := workspace.ReconcileRoleBindings(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
+		return harbor.MemberSync{}, err
+	}
 	// Read per reconcile rather than at startup, so rotating the credentials
 	// takes effect without a restart.
 	creds, err := workspace.OperatorHarborCredentials(ctx, r.Client)
@@ -185,9 +191,6 @@ func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv
 		return harbor.MemberSync{}, err
 	}
 
-	if err := workspace.ReconcileRoleBindings(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return harbor.MemberSync{}, err
-	}
 	if err := workspace.ReconcileServiceAccount(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
 		return harbor.MemberSync{}, err
 	}

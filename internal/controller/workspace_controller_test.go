@@ -720,8 +720,9 @@ var _ = Describe("Workspace Controller", func() {
 			})
 
 			// The client syncs every other member past one Harbor rejects; the
-			// workspace must likewise reconcile on, so access granted or revoked in
-			// the cluster does not wait on Harbor.
+			// workspace must likewise reconcile on, so the resources synced after
+			// Harbor and the status do not wait on that member. Access in the
+			// cluster is synced before Harbor, and waits on it in no case.
 			It("should reconcile past a group Harbor rejects, name it on Ready, and recover on retry", func() {
 				rejected := harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper}
 				harborFake.failedMembers = []harbor.MemberFailure{{
@@ -860,6 +861,68 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(len(note)).To(BeNumerically("<=", 1024))
 				Expect(utf8.ValidString(note)).To(BeTrue(), "the cut must not split a character")
 				Expect(note).To(ContainSubstring(`adding group "ops-leads": unexpected status 500`))
+			})
+		})
+
+		// The RoleBindings are synced before anything that needs Harbor, so a
+		// pass grants and revokes access in the cluster whatever Harbor does.
+		// The pass still fails, and is retried for the registry's sake.
+		Context("when Harbor cannot be used at all", func() {
+			dropAdminGroup := func() {
+				fetchResource(workspace, resourceName, "")
+				workspace.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+					{Name: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
+					{Name: viewGroup, Role: tenantv1alpha1.MemberRoleView},
+				}
+				Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
+			}
+			reconcileError := func() error {
+				nsName := types.NamespacedName{Name: resourceName}
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nsName})
+				return err
+			}
+			expectReadyFalse := func(messagePart string) {
+				fetchResource(workspace, resourceName, "")
+				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
+				Expect(readyCond).NotTo(BeNil())
+				Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+				Expect(readyCond.Message).To(ContainSubstring(messagePart))
+			}
+
+			It("should revoke a removed group in the cluster while Harbor's member list cannot be read", func() {
+				fullyReconcile()
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
+					userSubject(adminUser), groupSubject("oidc:ops-leads")))
+
+				harborFake.membersErr = goerrors.New("listing project members: unexpected status 503")
+				dropAdminGroup()
+
+				Expect(reconcileError()).To(MatchError(ContainSubstring("unexpected status 503")))
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(userSubject(adminUser)))
+				expectReadyFalse("unexpected status 503")
+			})
+
+			It("should revoke a removed group in the cluster while the Harbor credentials Secret is missing", func() {
+				fullyReconcile()
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
+					userSubject(adminUser), groupSubject("oidc:ops-leads")))
+
+				By("Taking the operator's Harbor Secret away, for this spec only")
+				var secret corev1.Secret
+				fetchResource(&secret, ws.OperatorSecretName, ws.OperatorNamespace)
+				Expect(k8sClient.Delete(ctx, &secret)).To(Succeed())
+				DeferCleanup(func() {
+					Expect(k8sClient.Create(ctx, &corev1.Secret{
+						Name:      ws.OperatorSecretName,
+						Namespace: ws.OperatorNamespace,
+						Data:      secret.Data,
+					})).To(Succeed())
+				})
+				dropAdminGroup()
+
+				Expect(reconcileError()).To(MatchError(ContainSubstring("reading Harbor credentials")))
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(userSubject(adminUser)))
+				expectReadyFalse("reading Harbor credentials")
 			})
 		})
 
