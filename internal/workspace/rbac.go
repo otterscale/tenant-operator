@@ -19,6 +19,7 @@ package workspace
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -51,6 +52,33 @@ func OperatorGroupPrefix(ctx context.Context, c client.Client) (string, error) {
 		return prefix, nil
 	}
 	return DefaultGroupPrefix, nil
+}
+
+// ValidateGroupSubjects refuses a group whose subject already starts with the
+// operator's group prefix. roleSubjects adds the prefix, so such a subject would
+// be bound under the prefix twice, which no token carries: the group would get
+// no access, and the Workspace would still report Ready.
+//
+// The prefix is operator config, so this cannot be a rule of the CRD. The
+// config is read only when ws has groups, so a workspace without any never
+// fails on it; when it cannot be read, the error is returned rather than the
+// subjects let through unchecked.
+func ValidateGroupSubjects(ctx context.Context, c client.Client, ws *tenantv1alpha1.Workspace) error {
+	if len(ws.Spec.Groups) == 0 {
+		return nil
+	}
+	prefix, err := OperatorGroupPrefix(ctx, c)
+	if err != nil {
+		return fmt.Errorf("failed to check the group subjects against the group prefix: %w", err)
+	}
+	for i, group := range ws.Spec.Groups {
+		if strings.HasPrefix(group.Subject, prefix) {
+			return fmt.Errorf(
+				"spec.groups[%d].subject %q starts with the group prefix %q: give the subject without the prefix, which the operator adds",
+				i, group.Subject, prefix)
+		}
+	}
+	return nil
 }
 
 // roleSubjects returns the RBAC subjects holding each role in w: members as

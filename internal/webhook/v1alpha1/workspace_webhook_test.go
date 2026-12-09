@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"context"
+	"errors"
 	"maps"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -358,5 +359,135 @@ var _ = Describe("Workspace Validator group admins", func() {
 	It("should deny a member of an edit group deleting the workspace", func() {
 		_, err := validator.ValidateDelete(newGroupAdminAdmissionContext(dave), oldWs)
 		Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+	})
+})
+
+// newGroupPrefixReader returns an empty reader that can list Workspaces and
+// look up Namespaces, which validating a create needs.
+func newGroupPrefixReader() client.Reader {
+	s := runtime.NewScheme()
+	Expect(corev1.AddToScheme(s)).To(Succeed())
+	Expect(tenantv1alpha1.AddToScheme(s)).To(Succeed())
+	return fake.NewClientBuilder().WithScheme(s).Build()
+}
+
+// newGroupPrefixClient returns a client whose operator config holds config; a
+// nil config means no ConfigMap. With getErr set, every ConfigMap read fails
+// with it, as it does while the API server cannot be reached.
+func newGroupPrefixClient(config map[string]string, getErr error) client.Client {
+	s := runtime.NewScheme()
+	Expect(corev1.AddToScheme(s)).To(Succeed())
+
+	builder := fake.NewClientBuilder().WithScheme(s)
+	if config != nil {
+		builder = builder.WithObjects(&corev1.ConfigMap{
+			Name:      workspace.OperatorConfigName,
+			Namespace: workspace.OperatorNamespace,
+			Data:      config,
+		})
+	}
+	return builder.WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok && getErr != nil {
+				return getErr
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+}
+
+// The operator adds the group prefix itself. A subject given with it would be
+// bound under the prefix twice, which no token carries: the group would get no
+// access, and the Workspace would still report Ready.
+var _ = Describe("Workspace Validator group prefix", func() {
+	var (
+		ws *tenantv1alpha1.Workspace
+		// A privileged caller, so that nothing but the group list is in question.
+		root authenticationv1.UserInfo
+	)
+
+	newValidator := func(c client.Client) WorkspaceCustomValidator {
+		return WorkspaceCustomValidator{Reader: newGroupPrefixReader(), Client: c}
+	}
+
+	BeforeEach(func() {
+		ws = &tenantv1alpha1.Workspace{
+			Name: "test-workspace",
+			Spec: tenantv1alpha1.WorkspaceSpec{
+				Namespace: "test-ns",
+				Members: []tenantv1alpha1.WorkspaceMember{
+					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
+				},
+				Groups: []tenantv1alpha1.WorkspaceGroup{
+					{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+					{Subject: "oidc:auditors", Role: tenantv1alpha1.MemberRoleView},
+				},
+			},
+		}
+		root = authenticationv1.UserInfo{Username: "root", Groups: []string{"system:masters"}}
+	})
+
+	It("should refuse a subject with the prefix on create, naming the entry", func() {
+		validator := newValidator(newGroupPrefixClient(nil, nil))
+
+		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
+		Expect(err).To(MatchError(And(
+			ContainSubstring(`spec.groups[1].subject "oidc:auditors"`),
+			ContainSubstring(`group prefix "oidc:"`),
+			ContainSubstring("without the prefix"),
+		)))
+	})
+
+	It("should refuse a subject with the prefix on update", func() {
+		validator := newValidator(newGroupPrefixClient(nil, nil))
+		oldWs := ws.DeepCopy()
+		oldWs.Spec.Groups = oldWs.Spec.Groups[:1]
+
+		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(root), oldWs, ws)
+		Expect(err).To(MatchError(ContainSubstring(`spec.groups[1].subject "oidc:auditors"`)))
+	})
+
+	It("should admit subjects without the prefix", func() {
+		validator := newValidator(newGroupPrefixClient(nil, nil))
+		ws.Spec.Groups[1].Subject = "auditors"
+
+		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("should check against the prefix the operator config sets", func() {
+		validator := newValidator(newGroupPrefixClient(map[string]string{workspace.GroupPrefixKey: "corp-sso:"}, nil))
+
+		By("Admitting a subject under the default prefix, which is no prefix here")
+		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
+		Expect(err).NotTo(HaveOccurred())
+
+		ws.Spec.Groups[0].Subject = "corp-sso:dev-team"
+		_, err = validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
+		Expect(err).To(MatchError(And(
+			ContainSubstring(`spec.groups[0].subject "corp-sso:dev-team"`),
+			ContainSubstring(`group prefix "corp-sso:"`),
+		)))
+	})
+
+	// Admitting unchecked would let through the very subjects the check is
+	// there for, so a config that cannot be read refuses the request.
+	It("should refuse a workspace with groups while the operator config cannot be read", func() {
+		validator := newValidator(newGroupPrefixClient(nil, errors.New("the API server is away")))
+
+		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
+		Expect(err).To(MatchError(ContainSubstring("the API server is away")))
+
+		oldWs := ws.DeepCopy()
+		_, err = validator.ValidateUpdate(newGroupAdminAdmissionContext(root), oldWs, ws)
+		Expect(err).To(MatchError(ContainSubstring("the API server is away")))
+	})
+
+	It("should not read the operator config for a workspace without groups", func() {
+		validator := newValidator(newGroupPrefixClient(nil, errors.New("the API server is away")))
+		ws.Spec.Groups = nil
+
+		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
+		Expect(err).NotTo(HaveOccurred())
 	})
 })

@@ -29,9 +29,10 @@ spec:
   # Optional. Groups granted access to the workspace, by the group name the
   # identity provider puts in the token, without a prefix: the operator binds
   # each one as the Kubernetes group "<GroupPrefix><subject>" ("oidc:dev-team"
-  # here). Subjects are not checked against the identity provider, and each
-  # one may appear only once. Group admins do not count toward the required
-  # admin member above.
+  # here), and a subject that already starts with the prefix is refused.
+  # Subjects are not checked against the identity provider, and each one may
+  # appear only once. Group admins do not count toward the required admin
+  # member above.
   groups:
     - subject: dev-team
       role: edit

@@ -543,6 +543,33 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 			Expect(err.Error()).To(ContainSubstring("Duplicate value"))
 		})
 
+		// The operator adds the group prefix, so a subject that already has it
+		// would be bound under the prefix twice and match nobody. The prefix is
+		// operator config, so the webhook refuses it rather than a CRD rule.
+		It("should reject a group subject that already carries the group prefix, naming the entry", func() {
+			workspace = workspaceWithGroups(
+				tenantv1alpha1.WorkspaceGroup{Subject: "ops-leads", Role: tenantv1alpha1.MemberRoleAdmin},
+				tenantv1alpha1.WorkspaceGroup{Subject: "oidc:dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+			)
+			err := k8sClient.Create(ctx, workspace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(`spec.groups[1].subject "oidc:dev-team"`))
+			Expect(err.Error()).To(ContainSubstring("without the prefix"))
+		})
+
+		It("should reject an update that adds a group subject with the group prefix", func() {
+			workspace = workspaceWithGroups(
+				tenantv1alpha1.WorkspaceGroup{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+			)
+			Expect(k8sClient.Create(ctx, workspace)).To(Succeed())
+
+			workspace.Spec.Groups = append(workspace.Spec.Groups,
+				tenantv1alpha1.WorkspaceGroup{Subject: "oidc:auditors", Role: tenantv1alpha1.MemberRoleView})
+			err := k8sClient.Update(ctx, workspace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(`spec.groups[1].subject "oidc:auditors"`))
+		})
+
 		It("should reject a Workspace whose only admin is a group", func() {
 			workspace = workspaceWithGroups(
 				tenantv1alpha1.WorkspaceGroup{Subject: "ops-leads", Role: tenantv1alpha1.MemberRoleAdmin},

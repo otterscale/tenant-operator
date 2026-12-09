@@ -90,8 +90,9 @@ type WorkspaceGroup struct {
 
 	// Subject is the group's name as the identity provider issues it, without a
 	// prefix: in OtterScale, a client role of the dashboard's Keycloak client.
-	// Any characters are allowed, but not leading or trailing whitespace. The
-	// subject is not checked against the identity provider, so one nobody
+	// Any characters are allowed, but not leading or trailing whitespace, and
+	// admission refuses a subject that starts with the operator's group prefix.
+	// The subject is not checked against the identity provider, so one nobody
 	// belongs to grants nothing.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=255
