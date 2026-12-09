@@ -77,8 +77,8 @@ spec:
                           whitespace
                         rule: self == self.trim()
                     role:
-                      description: Role defines the authorization level (Admin, Edit,
-                        View).
+                      description: Role defines the authorization level (admin, edit,
+                        view).
                       enum:
                       - admin
                       - edit
@@ -181,8 +181,8 @@ spec:
                         member.
                       type: string
                     role:
-                      description: Role defines the authorization level (Admin, Edit,
-                        View).
+                      description: Role defines the authorization level (admin, edit,
+                        view).
                       enum:
                       - admin
                       - edit
