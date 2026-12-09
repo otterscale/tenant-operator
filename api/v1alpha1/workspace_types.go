@@ -75,27 +75,29 @@ type WorkspaceMember struct {
 
 // WorkspaceGroup grants a role to everyone who belongs to a group.
 type WorkspaceGroup struct {
-	// The operator binds the group as the Kubernetes group GroupPrefix + Name,
+	// The field is called Subject, as WorkspaceMember's is, because both become
+	// the name of a RoleBinding subject: of kind User there, of kind Group here.
+	// The operator binds the group as the Kubernetes group GroupPrefix + Subject,
 	// GroupPrefix being a tenant-operator-config key (see GroupPrefixKey in
-	// internal/workspace), and adds Name itself as a group member of the
+	// internal/workspace), and adds Subject itself as a group member of the
 	// workspace's Harbor project. MaxLength is Keycloak's limit on a client role
-	// name, which is what OtterScale uses as the group name. The trim rule is
-	// there because a name with surrounding whitespace never equals the group in a
+	// name, which is what OtterScale uses as the subject. The trim rule is there
+	// because a subject with surrounding whitespace never equals the group in a
 	// token, so it would grant nothing without an error; it is a CEL rule rather
 	// than a Pattern because clients may evaluate Patterns with a regex dialect
 	// lacking Unicode whitespace classes, and its cost is what makes Groups need a
 	// MaxItems.
 
-	// Name is the group's name as the identity provider issues it, without a
+	// Subject is the group's name as the identity provider issues it, without a
 	// prefix: in OtterScale, a client role of the dashboard's Keycloak client.
 	// Any characters are allowed, but not leading or trailing whitespace. The
-	// name is not checked against the identity provider, so a name nobody
+	// subject is not checked against the identity provider, so one nobody
 	// belongs to grants nothing.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=255
-	// +kubebuilder:validation:XValidation:rule="self == self.trim()",message="group name must not be blank or start or end with whitespace"
+	// +kubebuilder:validation:XValidation:rule="self == self.trim()",message="group subject must not be blank or start or end with whitespace"
 	// +required
-	Name string `json:"name"`
+	Subject string `json:"subject"`
 
 	// Role defines the authorization level (admin, edit, view).
 	// +required
@@ -145,10 +147,10 @@ type WorkspaceSpec struct {
 	Members []WorkspaceMember `json:"members"`
 
 	// Groups is the list of groups granted access to this workspace, in addition
-	// to Members. Each name may appear only once. A group with the admin role
+	// to Members. Each subject may appear only once. A group with the admin role
 	// does not count as the admin that Members must include.
 	// +listType=map
-	// +listMapKey=name
+	// +listMapKey=subject
 	// +kubebuilder:validation:MaxItems=256
 	// +optional
 	Groups []WorkspaceGroup `json:"groups,omitempty"`

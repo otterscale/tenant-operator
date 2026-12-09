@@ -313,7 +313,7 @@ var _ = Describe("Workspace Validator group admins", func() {
 					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
 				},
 				Groups: []tenantv1alpha1.WorkspaceGroup{
-					{Name: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+					{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
 				},
 			},
 		}
@@ -324,7 +324,7 @@ var _ = Describe("Workspace Validator group admins", func() {
 		oldWs.Spec.Groups[0].Role = tenantv1alpha1.MemberRoleAdmin
 		newWs := oldWs.DeepCopy()
 		newWs.Spec.Groups = append(newWs.Spec.Groups, tenantv1alpha1.WorkspaceGroup{
-			Name: "auditors", Role: tenantv1alpha1.MemberRoleView,
+			Subject: "auditors", Role: tenantv1alpha1.MemberRoleView,
 		})
 
 		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(dave), oldWs, newWs)
@@ -348,7 +348,7 @@ var _ = Describe("Workspace Validator group admins", func() {
 		dave.Groups = []string{"oidc:dev-admins"}
 		newWs := oldWs.DeepCopy()
 		newWs.Spec.Groups = append(newWs.Spec.Groups, tenantv1alpha1.WorkspaceGroup{
-			Name: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin,
+			Subject: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin,
 		})
 
 		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(dave), oldWs, newWs)

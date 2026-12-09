@@ -568,9 +568,9 @@ var _ = Describe("Workspace Controller", func() {
 		BeforeEach(func() {
 			workspace = makeWorkspace(resourceName, namespaceName, func(w *tenantv1alpha1.Workspace) {
 				w.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-					{Name: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
-					{Name: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
-					{Name: viewGroup, Role: tenantv1alpha1.MemberRoleView},
+					{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
+					{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
+					{Subject: viewGroup, Role: tenantv1alpha1.MemberRoleView},
 				}
 			})
 		})
@@ -668,7 +668,7 @@ var _ = Describe("Workspace Controller", func() {
 					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "ops"},
 				}
 				workspace.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-					{Name: "ops", Role: tenantv1alpha1.MemberRoleView},
+					{Subject: "ops", Role: tenantv1alpha1.MemberRoleView},
 				}
 			})
 
@@ -706,8 +706,8 @@ var _ = Describe("Workspace Controller", func() {
 
 				fetchResource(workspace, resourceName, "")
 				workspace.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-					{Name: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
-					{Name: editGroup, Role: tenantv1alpha1.MemberRoleView},
+					{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
+					{Subject: editGroup, Role: tenantv1alpha1.MemberRoleView},
 				}
 				Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
 				executeReconcile()
@@ -871,8 +871,8 @@ var _ = Describe("Workspace Controller", func() {
 			dropAdminGroup := func() {
 				fetchResource(workspace, resourceName, "")
 				workspace.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-					{Name: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
-					{Name: viewGroup, Role: tenantv1alpha1.MemberRoleView},
+					{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
+					{Subject: viewGroup, Role: tenantv1alpha1.MemberRoleView},
 				}
 				Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
 			}

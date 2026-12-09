@@ -154,7 +154,7 @@ func ReconcileHarbor(
 			// Harbor reads groups from a token claim that carries the bare name,
 			// so the RBAC group prefix does not apply here.
 			Kind:   harbor.MemberGroup,
-			Name:   g.Name,
+			Name:   g.Subject,
 			RoleID: harborRoleID(g.Role),
 		})
 	}

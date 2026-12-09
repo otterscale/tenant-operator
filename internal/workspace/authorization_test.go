@@ -140,7 +140,7 @@ var _ = Describe("AuthorizeCreation", func() {
 		// could later be added to does not.
 		It("should deny a creator who is admin only through a group", func() {
 			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-				{Name: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin},
+				{Subject: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin},
 			}
 
 			err := workspace.AuthorizeCreation(ctx, c,
@@ -227,9 +227,9 @@ var _ = Describe("AuthorizeModification", func() {
 				{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
 			})
 			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-				{Name: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin},
-				{Name: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
-				{Name: "auditors", Role: tenantv1alpha1.MemberRoleView},
+				{Subject: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin},
+				{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+				{Subject: "auditors", Role: tenantv1alpha1.MemberRoleView},
 			}
 		})
 
@@ -267,7 +267,7 @@ var _ = Describe("AuthorizeModification", func() {
 			})
 			// An unrelated admin group, so the group rule is in play at all.
 			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-				{Name: "ops-leads", Role: tenantv1alpha1.MemberRoleAdmin},
+				{Subject: "ops-leads", Role: tenantv1alpha1.MemberRoleAdmin},
 			}
 
 			err := workspace.AuthorizeModification(ctx, c,

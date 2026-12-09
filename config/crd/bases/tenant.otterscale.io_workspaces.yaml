@@ -56,26 +56,12 @@ spec:
               groups:
                 description: |-
                   Groups is the list of groups granted access to this workspace, in addition
-                  to Members. Each name may appear only once. A group with the admin role
+                  to Members. Each subject may appear only once. A group with the admin role
                   does not count as the admin that Members must include.
                 items:
                   description: WorkspaceGroup grants a role to everyone who belongs
                     to a group.
                   properties:
-                    name:
-                      description: |-
-                        Name is the group's name as the identity provider issues it, without a
-                        prefix: in OtterScale, a client role of the dashboard's Keycloak client.
-                        Any characters are allowed, but not leading or trailing whitespace. The
-                        name is not checked against the identity provider, so a name nobody
-                        belongs to grants nothing.
-                      maxLength: 255
-                      minLength: 1
-                      type: string
-                      x-kubernetes-validations:
-                      - message: group name must not be blank or start or end with
-                          whitespace
-                        rule: self == self.trim()
                     role:
                       description: Role defines the authorization level (admin, edit,
                         view).
@@ -84,14 +70,28 @@ spec:
                       - edit
                       - view
                       type: string
+                    subject:
+                      description: |-
+                        Subject is the group's name as the identity provider issues it, without a
+                        prefix: in OtterScale, a client role of the dashboard's Keycloak client.
+                        Any characters are allowed, but not leading or trailing whitespace. The
+                        subject is not checked against the identity provider, so one nobody
+                        belongs to grants nothing.
+                      maxLength: 255
+                      minLength: 1
+                      type: string
+                      x-kubernetes-validations:
+                      - message: group subject must not be blank or start or end with
+                          whitespace
+                        rule: self == self.trim()
                   required:
-                  - name
                   - role
+                  - subject
                   type: object
                 maxItems: 256
                 type: array
                 x-kubernetes-list-map-keys:
-                - name
+                - subject
                 x-kubernetes-list-type: map
               limitRange:
                 description: LimitRange defines the default resource limits and requests

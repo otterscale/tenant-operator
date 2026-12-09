@@ -31,7 +31,7 @@ import (
 
 const (
 	// GroupPrefixKey is the tenant-operator-config key carrying the prefix that
-	// turns a Workspace group name into the Kubernetes group bound in RBAC.
+	// turns a Workspace group's subject into the Kubernetes group bound in RBAC.
 	GroupPrefixKey = "GroupPrefix"
 
 	// DefaultGroupPrefix applies when GroupPrefixKey is unset or empty. It is
@@ -54,7 +54,7 @@ func OperatorGroupPrefix(ctx context.Context, c client.Client) (string, error) {
 }
 
 // roleSubjects returns the RBAC subjects holding each role in w: members as
-// Users, groups as Groups named groupPrefix + name. A role nobody holds has no
+// Users, groups as Groups named groupPrefix + subject. A role nobody holds has no
 // entry, which makes this the one place that decides which roles are held.
 func roleSubjects(w *tenantv1alpha1.Workspace, groupPrefix string) map[tenantv1alpha1.MemberRole][]rbacv1.Subject {
 	subjectsByRole := make(map[tenantv1alpha1.MemberRole][]rbacv1.Subject)
@@ -69,7 +69,7 @@ func roleSubjects(w *tenantv1alpha1.Workspace, groupPrefix string) map[tenantv1a
 		subjectsByRole[group.Role] = append(subjectsByRole[group.Role], rbacv1.Subject{
 			Kind:     rbacv1.GroupKind,
 			APIGroup: rbacv1.GroupName,
-			Name:     groupPrefix + group.Name,
+			Name:     groupPrefix + group.Subject,
 		})
 	}
 	return subjectsByRole
