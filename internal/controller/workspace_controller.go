@@ -518,8 +518,7 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 	}
 	pending := ""
 	if len(harborMembers.MissingUsers) > 0 {
-		pending = fmt.Sprintf("Waiting for Harbor users to be provisioned: %s",
-			strings.Join(harborMembers.MissingUsers, ", "))
+		pending = "Waiting for Harbor users to be provisioned: " + firstFewNames(harborMembers.MissingUsers)
 	}
 	switch {
 	case len(harborMembers.Failed) > 0:
@@ -581,12 +580,28 @@ func failedHarborMembersMessage(failures []harbor.MemberFailure) string {
 	var sentences []string
 	if len(notSynced) > 0 {
 		sentences = append(sentences,
-			"Failed to add or re-role these Harbor project members, retrying: "+strings.Join(notSynced, ", "))
+			"Failed to add or re-role these Harbor project members, retrying: "+firstFewNames(notSynced))
 	}
 	if len(notRemoved) > 0 {
 		sentences = append(sentences,
 			"Failed to remove these Harbor project members, they still have access, retrying: "+
-				strings.Join(notRemoved, ", "))
+				firstFewNames(notRemoved))
 	}
 	return strings.Join(sentences, ". ")
+}
+
+// maxNamesInConditionMessage bounds each list of names in the Ready condition
+// message. The CRD caps a condition message at 32768 characters and a name can
+// be 255 long, so a message naming every member of a large workspace would
+// make the status patch itself fail.
+const maxNamesInConditionMessage = 10
+
+// firstFewNames lists names for a condition message, giving the count and only
+// the first maxNamesInConditionMessage when there are more.
+func firstFewNames(names []string) string {
+	if len(names) <= maxNamesInConditionMessage {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%d in all, the first %d: %s", len(names), maxNamesInConditionMessage,
+		strings.Join(names[:maxNamesInConditionMessage], ", "))
 }

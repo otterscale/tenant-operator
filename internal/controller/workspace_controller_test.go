@@ -780,6 +780,35 @@ var _ = Describe("Workspace Controller", func() {
 						`Failed to remove these Harbor project members, they still have access, retrying: user "left-the-team"`))
 			})
 
+			// The CRD limits a condition message to 32768 characters, and a
+			// workspace may list 256 groups with names of 255: naming every one
+			// would make the status patch fail on each retry, leaving the
+			// failure off the status altogether.
+			It("should name only the first few of many failed members", func() {
+				groupName := func(i int) string {
+					return fmt.Sprintf("group-%03d-%s", i, strings.Repeat("x", 245))
+				}
+				for i := range 256 {
+					name := groupName(i)
+					harborFake.failedMembers = append(harborFake.failedMembers, harbor.MemberFailure{
+						Operation: harbor.OperationAdd,
+						Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: name, RoleID: harbor.RoleGuest},
+						Err:       fmt.Errorf("adding group %q: unexpected status 500", name),
+					})
+				}
+
+				reconcileExpectingFailure()
+
+				fetchResource(workspace, resourceName, "")
+				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
+				Expect(readyCond).NotTo(BeNil(), "the status patch must go through")
+				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
+				Expect(readyCond.Message).To(HavePrefix(
+					`Failed to add or re-role these Harbor project members, retrying: 256 in all, the first 10: group "group-000-`))
+				Expect(readyCond.Message).To(ContainSubstring(groupName(9)))
+				Expect(readyCond.Message).NotTo(ContainSubstring(groupName(10)))
+			})
+
 			// The API server rejects an event whose note is over 1024 bytes
 			// ("can have at most 1024 characters", measured on the envtest API
 			// server), and a rejected event is lost. Each Harbor answer can be
