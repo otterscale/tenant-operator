@@ -65,7 +65,7 @@ func TokenReviewerClusterRoleBindingName(workspace string) string {
 }
 
 // WorkspaceRoleBindingName names the RoleBinding, in the workspace namespace,
-// that grants role to the workspace's members.
+// that grants role to the workspace's members and groups.
 func WorkspaceRoleBindingName(role tenantv1alpha1.MemberRole) string {
 	return "workspace-role-binding-" + string(role)
 }
