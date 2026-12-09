@@ -258,6 +258,26 @@ var _ = Describe("AuthorizeModification", func() {
 				authenticationv1.UserInfo{Username: "oidc:dev-admins"}, false),
 		)
 
+		// Only a Group subject of the admin RoleBinding stands for a group. A
+		// personal admin whose subject reads like a prefixed group name is a User
+		// subject, and admits nobody for belonging to a group of that name.
+		It("should deny a caller whose group is named like a personal admin's subject", func() {
+			ws = newWorkspace([]tenantv1alpha1.WorkspaceMember{
+				{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "oidc:dev-team"},
+			})
+			// An unrelated admin group, so the group rule is in play at all.
+			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+				{Name: "ops-leads", Role: tenantv1alpha1.MemberRoleAdmin},
+			}
+
+			err := workspace.AuthorizeModification(ctx, c,
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-team"}}, ws)
+			Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+
+			Expect(workspace.AuthorizeModification(ctx, c,
+				authenticationv1.UserInfo{Username: "erin", Groups: []string{"oidc:ops-leads"}}, ws)).To(Succeed())
+		})
+
 		It("should match admin groups under the prefix set in the operator config", func() {
 			c = newFakeClient(nil, &corev1.ConfigMap{
 				Name:      workspace.OperatorConfigName,

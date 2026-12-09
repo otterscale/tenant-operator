@@ -660,6 +660,33 @@ var _ = Describe("Workspace Controller", func() {
 			})
 		})
 
+		// A member and a group may share a name. They stay two subjects in the
+		// cluster and two members in Harbor, each with its own role.
+		Context("with a member and a group of the same name", func() {
+			BeforeEach(func() {
+				workspace.Spec.Members = []tenantv1alpha1.WorkspaceMember{
+					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "ops"},
+				}
+				workspace.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+					{Name: "ops", Role: tenantv1alpha1.MemberRoleView},
+				}
+			})
+
+			It("should bind and add each under its own kind and role", func() {
+				fullyReconcile()
+
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
+					userSubject("ops")))
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleView)).To(ConsistOf(
+					groupSubject("oidc:ops")))
+
+				Expect(harborFake.desiredMembers).To(ConsistOf(
+					harbor.ProjectMember{Kind: harbor.MemberUser, Name: "ops", RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: "ops", RoleID: harbor.RoleGuest},
+				))
+			})
+		})
+
 		Context("in Harbor", func() {
 			// Harbor matches a group member against the token's groups claim,
 			// which carries the bare client role name, so no prefix is added.

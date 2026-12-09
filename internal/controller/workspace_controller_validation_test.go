@@ -309,6 +309,72 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 		})
 	})
 
+	// The caller's groups reach the webhook as the API server reports them:
+	// already prefixed, next to the groups every authenticated user is in.
+	Context("Admission Policy - Update/Delete Authorization through a group", func() {
+		var (
+			groupAdminClient  client.Client
+			groupEditorClient client.Client
+		)
+
+		BeforeEach(func() {
+			workspace = &tenantv1alpha1.Workspace{
+				Name: resourceName,
+				Spec: tenantv1alpha1.WorkspaceSpec{
+					Namespace: string(uuid.NewUUID()),
+					Members: []tenantv1alpha1.WorkspaceMember{
+						{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "admin-user"},
+					},
+					Groups: []tenantv1alpha1.WorkspaceGroup{
+						{Name: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin},
+						{Name: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, workspace)).To(Succeed())
+
+			groupAdminClient = createImpersonatedClient("dave", []string{"system:authenticated", "oidc:dev-admins"})
+			groupEditorClient = createImpersonatedClient("dave", []string{"system:authenticated", "oidc:dev-team"})
+		})
+
+		It("should allow a member of an admin group to update workspace", func() {
+			var w tenantv1alpha1.Workspace
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName}, &w)).To(Succeed())
+
+			w.Spec.NetworkIsolation.Enabled = true
+			Expect(groupAdminClient.Update(ctx, &w)).To(Succeed())
+		})
+
+		It("should allow a member of an admin group to delete workspace", func() {
+			var w tenantv1alpha1.Workspace
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName}, &w)).To(Succeed())
+
+			Expect(groupAdminClient.Delete(ctx, &w)).To(Succeed())
+
+			// Already gone; keep AfterEach from deleting it again.
+			workspace = nil
+		})
+
+		It("should deny a member of an edit group from updating workspace", func() {
+			var w tenantv1alpha1.Workspace
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName}, &w)).To(Succeed())
+
+			w.Spec.NetworkIsolation.Enabled = true
+			err := groupEditorClient.Update(ctx, &w)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("only users with the 'admin' role"))
+		})
+
+		It("should deny a member of an edit group from deleting workspace", func() {
+			var w tenantv1alpha1.Workspace
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName}, &w)).To(Succeed())
+
+			err := groupEditorClient.Delete(ctx, &w)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("only users with the 'admin' role"))
+		})
+	})
+
 	Context("CRD CEL Validations", func() {
 		It("should reject a Workspace with no admin member", func() {
 			workspace = &tenantv1alpha1.Workspace{
@@ -417,6 +483,17 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 			// Unicode whitespace counts too, as in Go's strings.TrimSpace.
 			Entry("a leading ideographic space", "　dev-ops"),
 		)
+
+		It("should reject a group role other than admin, edit or view, naming the entry", func() {
+			workspace = workspaceWithGroups(
+				tenantv1alpha1.WorkspaceGroup{Name: "ops-leads", Role: tenantv1alpha1.MemberRoleAdmin},
+				tenantv1alpha1.WorkspaceGroup{Name: "dev-team", Role: "owner"},
+			)
+			err := k8sClient.Create(ctx, workspace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.groups[1].role"))
+			Expect(err.Error()).To(ContainSubstring(`Unsupported value: "owner"`))
+		})
 
 		It("should reject more than 256 groups", func() {
 			groups := make([]tenantv1alpha1.WorkspaceGroup, 257)
