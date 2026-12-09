@@ -129,18 +129,28 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, nil
 	}
 
-	missingHarborMembers, err := r.reconcileResources(ctx, &w)
+	harborMembers, err := r.reconcileResources(ctx, &w)
 	if err != nil {
 		return r.handleReconcileError(ctx, &w, err)
 	}
 
-	if err := r.updateStatus(ctx, &w, missingHarborMembers); err != nil {
+	if err := r.updateStatus(ctx, &w, harborMembers); err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// Members Harbor did not accept are retried with controller-runtime's
+	// backoff, like any other failure; the status already names them.
+	if len(harborMembers.Failed) > 0 {
+		errs := make([]error, 0, len(harborMembers.Failed))
+		for _, f := range harborMembers.Failed {
+			errs = append(errs, f.Err)
+		}
+		return ctrl.Result{}, fmt.Errorf("syncing Harbor project members: %w", errors.Join(errs...))
 	}
 
 	// There is no watch on Harbor users, so a timed requeue is the only way
 	// pending members get picked up without a spec change.
-	if len(missingHarborMembers) > 0 {
+	if len(harborMembers.MissingUsers) > 0 {
 		return ctrl.Result{RequeueAfter: missingHarborMembersRequeue}, nil
 	}
 
@@ -148,45 +158,45 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 }
 
 // reconcileResources orchestrates the domain-level resource sync in order.
-// Returns the members whose Harbor user accounts do not yet exist.
-func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv1alpha1.Workspace) ([]string, error) {
+// Returns the Harbor members the sync left out of line.
+func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv1alpha1.Workspace) (harbor.MemberSync, error) {
 	if err := workspace.ReconcileNamespace(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 	// Read per reconcile rather than at startup, so rotating the credentials
 	// takes effect without a restart.
 	creds, err := workspace.OperatorHarborCredentials(ctx, r.Client)
 	if err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
-	missingHarborMembers, err := workspace.ReconcileHarbor(
+	harborMembers, err := workspace.ReconcileHarbor(
 		ctx, r.Client, r.Scheme, w, r.Version, r.harborClient(creds), creds.URL)
 	if err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 	if err := workspace.ReconcileHelmRepository(ctx, r.Client, r.Scheme, w, r.Version, creds.URL); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 
 	if err := workspace.ReconcileRoleBindings(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 	if err := workspace.ReconcileServiceAccount(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 	if err := workspace.ReconcileTokenReviewer(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 	if err := workspace.ReconcileResourceQuota(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 	if err := workspace.ReconcileLimitRange(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 	if err := workspace.ReconcileNetworkIsolation(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
-	return missingHarborMembers, nil
+	return harborMembers, nil
 }
 
 // handleReconcileError categorizes errors and updates status accordingly.
@@ -418,9 +428,10 @@ func (r *WorkspaceReconciler) allWorkspaceRequests(ctx context.Context) []reconc
 }
 
 // updateStatus computes the status from the observed state and patches it.
-// A non-empty missingHarborMembers sets Ready=False with reason
-// HarborMembersPending so the partial state is visible to users.
-func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha1.Workspace, missingHarborMembers []string) error {
+// Harbor members left out of line set Ready=False so the partial state is
+// visible to users: HarborMembersFailed when Harbor did not accept some, else
+// HarborMembersPending when some users have no Harbor account yet.
+func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha1.Workspace, harborMembers harbor.MemberSync) error {
 	newStatus := w.Status.DeepCopy()
 	newStatus.ObservedGeneration = w.Generation
 
@@ -428,20 +439,13 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 		Name: w.Spec.Namespace,
 	}
 
-	// Deterministic order, to prevent status flapping.
-	rolesInUse := make(map[tenantv1alpha1.MemberRole]bool)
-	for _, m := range w.Spec.Members {
-		rolesInUse[m.Role] = true
-	}
-
+	// HeldRoles has a deterministic order, which prevents status flapping.
 	newStatus.RoleBindingRefs = nil
-	for _, role := range tenantv1alpha1.AllMemberRoles() {
-		if rolesInUse[role] {
-			newStatus.RoleBindingRefs = append(newStatus.RoleBindingRefs, tenantv1alpha1.ResourceReference{
-				Name:      workspace.RoleBindingName + "-" + string(role),
-				Namespace: w.Spec.Namespace,
-			})
-		}
+	for _, role := range workspace.HeldRoles(w) {
+		newStatus.RoleBindingRefs = append(newStatus.RoleBindingRefs, tenantv1alpha1.ResourceReference{
+			Name:      workspace.WorkspaceRoleBindingName(role),
+			Namespace: w.Spec.Namespace,
+		})
 	}
 
 	if w.Spec.ResourceQuota != nil {
@@ -495,13 +499,30 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 		Message:            "Workspace resources are successfully reconciled",
 		ObservedGeneration: w.Generation,
 	}
-	if len(missingHarborMembers) > 0 {
+	pending := ""
+	if len(harborMembers.MissingUsers) > 0 {
+		pending = fmt.Sprintf("Waiting for Harbor users to be provisioned: %s",
+			strings.Join(harborMembers.MissingUsers, ", "))
+	}
+	switch {
+	case len(harborMembers.Failed) > 0:
+		// Only the names go here; Harbor's answers are in the reconcile error
+		// logged for the retry.
+		failed := make([]string, 0, len(harborMembers.Failed))
+		for _, f := range harborMembers.Failed {
+			failed = append(failed, f.Member.String())
+		}
+		readyCondition.Status = metav1.ConditionFalse
+		readyCondition.Reason = "HarborMembersFailed"
+		readyCondition.Message = fmt.Sprintf("Harbor did not accept these members, retrying: %s",
+			strings.Join(failed, ", "))
+		if pending != "" {
+			readyCondition.Message += ". " + pending
+		}
+	case pending != "":
 		readyCondition.Status = metav1.ConditionFalse
 		readyCondition.Reason = "HarborMembersPending"
-		readyCondition.Message = fmt.Sprintf(
-			"Waiting for Harbor users to be provisioned: %s",
-			strings.Join(missingHarborMembers, ", "),
-		)
+		readyCondition.Message = pending
 	}
 	meta.SetStatusCondition(&newStatus.Conditions, readyCondition)
 

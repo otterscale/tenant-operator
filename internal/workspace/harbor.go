@@ -115,9 +115,9 @@ func IsOperatorSecret(obj client.Object) bool {
 // ReconcileHarbor ensures the Harbor project, robot account, docker-registry
 // Secret and default ServiceAccount imagePullSecrets are configured.
 //
-// Returns the members whose Harbor user accounts do not exist yet. The rest of
-// reconcile completes normally; the caller requeues so they get added once
-// Harbor provisions them.
+// Returns the members the sync left out of line: users Harbor has no account
+// for yet, and members Harbor did not accept. The rest of reconcile completes
+// normally; the caller reports them and retries.
 func ReconcileHarbor(
 	ctx context.Context,
 	c client.Client,
@@ -126,17 +126,17 @@ func ReconcileHarbor(
 	version string,
 	harborClient harbor.Client,
 	harborURL string,
-) ([]string, error) {
+) (harbor.MemberSync, error) {
 	logger := log.FromContext(ctx)
 	projectName := w.Spec.Namespace
 	robotName := w.Spec.Namespace
 
 	if err := harborClient.EnsureProject(ctx, projectName); err != nil {
-		return nil, fmt.Errorf("ensuring Harbor project: %w", err)
+		return harbor.MemberSync{}, fmt.Errorf("ensuring Harbor project: %w", err)
 	}
 
 	// Service accounts are excluded — they have no Harbor user identity.
-	harborMembers := make([]harbor.ProjectMember, 0, len(w.Spec.Members))
+	harborMembers := make([]harbor.ProjectMember, 0, len(w.Spec.Members)+len(w.Spec.Groups))
 	for _, m := range w.Spec.Members {
 		if m.ServiceAccount {
 			continue
@@ -144,21 +144,32 @@ func ReconcileHarbor(
 		harborMembers = append(harborMembers, harbor.ProjectMember{
 			// Harbor federates against the same OIDC provider as the cluster, so
 			// the RBAC subject is already the name Harbor knows the user by.
-			Username: m.Subject,
-			RoleID:   harborRoleID(m.Role),
+			Kind:   harbor.MemberUser,
+			Name:   m.Subject,
+			RoleID: harborRoleID(m.Role),
 		})
 	}
-	missingMembers, err := harborClient.ReconcileProjectMembers(ctx, projectName, harborMembers)
-	if err != nil {
-		return nil, fmt.Errorf("reconciling Harbor project members: %w", err)
+	for _, g := range w.Spec.Groups {
+		harborMembers = append(harborMembers, harbor.ProjectMember{
+			// Harbor reads groups from a token claim that carries the bare name,
+			// so the RBAC group prefix does not apply here.
+			Kind:   harbor.MemberGroup,
+			Name:   g.Name,
+			RoleID: harborRoleID(g.Role),
+		})
 	}
-	if len(missingMembers) > 0 {
-		logger.Info("Some Harbor users do not exist yet; skipping and will retry on next reconcile", "missing", missingMembers)
+	memberSync, err := harborClient.ReconcileProjectMembers(ctx, projectName, harborMembers)
+	if err != nil {
+		return harbor.MemberSync{}, fmt.Errorf("reconciling Harbor project members: %w", err)
+	}
+	if len(memberSync.MissingUsers) > 0 {
+		logger.Info("Some Harbor users do not exist yet; skipping and will retry on next reconcile",
+			"missing", memberSync.MissingUsers)
 	}
 
 	creds, err := harborClient.EnsureRobot(ctx, projectName, robotName)
 	if err != nil {
-		return nil, fmt.Errorf("ensuring Harbor robot account: %w", err)
+		return harbor.MemberSync{}, fmt.Errorf("ensuring Harbor robot account: %w", err)
 	}
 
 	// A robot that was already there yields no credentials — Harbor reveals a
@@ -172,14 +183,14 @@ func ReconcileHarbor(
 	if creds == nil {
 		missing, err := imagePullSecretMissing(ctx, c, w.Spec.Namespace)
 		if err != nil {
-			return nil, err
+			return harbor.MemberSync{}, err
 		}
 		if missing {
 			logger.Info("Image pull Secret is missing; refreshing the Harbor robot secret to rebuild it",
 				"robot", robotName)
 			creds, err = harborClient.RefreshRobotSecret(ctx, projectName, robotName)
 			if err != nil {
-				return nil, fmt.Errorf("refreshing Harbor robot secret: %w", err)
+				return harbor.MemberSync{}, fmt.Errorf("refreshing Harbor robot secret: %w", err)
 			}
 		}
 	}
@@ -189,15 +200,15 @@ func ReconcileHarbor(
 	// the loop converges instead of getting stuck.
 	if creds != nil {
 		if err := reconcileImagePullSecret(ctx, c, scheme, w, version, harborURL, creds); err != nil {
-			return nil, err
+			return harbor.MemberSync{}, err
 		}
 	}
 
 	if err := ensureImagePullSecret(ctx, c, w.Spec.Namespace); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 
-	return missingMembers, nil
+	return memberSync, nil
 }
 
 // imagePullSecretMissing reports whether the workspace's image pull Secret is

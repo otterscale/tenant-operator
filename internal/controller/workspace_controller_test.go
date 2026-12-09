@@ -99,6 +99,30 @@ var _ = Describe("Workspace Controller", func() {
 		}, timeout, interval).Should(Succeed())
 	}
 
+	// applyOperatorConfig writes data as the whole tenant-operator-config
+	// ConfigMap, deleted again once the spec ends.
+	applyOperatorConfig := func(data map[string]string) {
+		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
+			Name: ws.OperatorNamespace,
+		}))).To(Succeed())
+
+		globalConfig := &corev1.ConfigMap{
+			Name:      ws.OperatorConfigName,
+			Namespace: ws.OperatorNamespace,
+			Data:      data,
+		}
+		if err := k8sClient.Create(ctx, globalConfig); errors.IsAlreadyExists(err) {
+			fetchResource(globalConfig, ws.OperatorConfigName, ws.OperatorNamespace)
+			globalConfig.Data = data
+			Expect(k8sClient.Update(ctx, globalConfig)).To(Succeed())
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+		}
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, globalConfig))).To(Succeed())
+		})
+	}
+
 	// --- Lifecycle ---
 
 	BeforeEach(func() {
@@ -142,7 +166,7 @@ var _ = Describe("Workspace Controller", func() {
 
 			By("Verifying the Admin RoleBinding")
 			var rb rbacv1.RoleBinding
-			fetchResource(&rb, ws.RoleBindingName+"-admin", namespaceName)
+			fetchResource(&rb, ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleAdmin), namespaceName)
 			Expect(rb.Subjects).To(ContainElement(WithTransform(func(s rbacv1.Subject) string { return s.Name }, Equal(adminUser))))
 
 			By("Verifying the deployer ServiceAccount and its namespaced admin RoleBinding")
@@ -242,8 +266,9 @@ var _ = Describe("Workspace Controller", func() {
 			fullyReconcile()
 
 			Expect(harborFake.desiredMembers).To(ConsistOf(harbor.ProjectMember{
-				Username: adminUser,
-				RoleID:   harbor.RoleProjectAdmin,
+				Kind:   harbor.MemberUser,
+				Name:   adminUser,
+				RoleID: harbor.RoleProjectAdmin,
 			}))
 		})
 
@@ -309,25 +334,7 @@ var _ = Describe("Workspace Controller", func() {
 		// The Rancher Project ID is operator-wide configuration read from the
 		// tenant-operator-config ConfigMap, not a Workspace spec field.
 		BeforeEach(func() {
-			Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
-				Name: ws.OperatorNamespace,
-			}))).To(Succeed())
-
-			globalConfig := &corev1.ConfigMap{
-				Name:      ws.OperatorConfigName,
-				Namespace: ws.OperatorNamespace,
-				Data:      map[string]string{ws.RancherProjectIDKey: rancherProjectID},
-			}
-			if err := k8sClient.Create(ctx, globalConfig); errors.IsAlreadyExists(err) {
-				fetchResource(globalConfig, ws.OperatorConfigName, ws.OperatorNamespace)
-				globalConfig.Data = map[string]string{ws.RancherProjectIDKey: rancherProjectID}
-				Expect(k8sClient.Update(ctx, globalConfig)).To(Succeed())
-			} else {
-				Expect(err).NotTo(HaveOccurred())
-			}
-			DeferCleanup(func() {
-				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, globalConfig))).To(Succeed())
-			})
+			applyOperatorConfig(map[string]string{ws.RancherProjectIDKey: rancherProjectID})
 		})
 
 		It("should reconcile the namespace annotation from the global config", func() {
@@ -517,7 +524,7 @@ var _ = Describe("Workspace Controller", func() {
 
 			By("Checking View RoleBinding")
 			var viewBinding rbacv1.RoleBinding
-			fetchResource(&viewBinding, ws.RoleBindingName+"-view", namespaceName)
+			fetchResource(&viewBinding, ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleView), namespaceName)
 			Expect(viewBinding.Subjects).To(ContainElement(WithTransform(func(s rbacv1.Subject) string { return s.Name }, Equal(viewUser))))
 
 			By("Removing View Member")
@@ -530,7 +537,212 @@ var _ = Describe("Workspace Controller", func() {
 			fullyReconcile()
 
 			By("Verifying View RoleBinding is gone")
-			Expect(errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: ws.RoleBindingName + "-view", Namespace: namespaceName}, &viewBinding))).To(BeTrue())
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleView), Namespace: namespaceName}, &viewBinding))).To(BeTrue())
+		})
+	})
+
+	Context("Workspace Groups", func() {
+		const (
+			adminGroup = "ops-leads"
+			editGroup  = "dev-team"
+			viewGroup  = "auditors"
+		)
+
+		// The subjects the operator is expected to bind, written out literally so
+		// the expectations do not reuse the operator's own prefixing.
+		userSubject := func(name string) rbacv1.Subject {
+			return rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: name}
+		}
+		groupSubject := func(name string) rbacv1.Subject {
+			return rbacv1.Subject{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: name}
+		}
+		roleBindingSubjects := func(role tenantv1alpha1.MemberRole) []rbacv1.Subject {
+			var rb rbacv1.RoleBinding
+			fetchResource(&rb, ws.WorkspaceRoleBindingName(role), namespaceName)
+			return rb.Subjects
+		}
+
+		BeforeEach(func() {
+			workspace = makeWorkspace(resourceName, namespaceName, func(w *tenantv1alpha1.Workspace) {
+				w.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+					{Name: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
+					{Name: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
+					{Name: viewGroup, Role: tenantv1alpha1.MemberRoleView},
+				}
+			})
+		})
+
+		It("should bind each group to its role as an oidc:-prefixed Group subject", func() {
+			fullyReconcile()
+
+			Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
+				userSubject(adminUser), groupSubject("oidc:ops-leads")))
+			Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
+				groupSubject("oidc:dev-team")))
+			Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleView)).To(ConsistOf(
+				groupSubject("oidc:auditors")))
+		})
+
+		It("should keep a group-only role's RoleBinding until its groups are removed", func() {
+			fullyReconcile()
+
+			fetchResource(workspace, resourceName, "")
+			Expect(workspace.Status.RoleBindingRefs).To(ConsistOf(
+				tenantv1alpha1.ResourceReference{Name: ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleAdmin), Namespace: namespaceName},
+				tenantv1alpha1.ResourceReference{Name: ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleEdit), Namespace: namespaceName},
+				tenantv1alpha1.ResourceReference{Name: ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleView), Namespace: namespaceName},
+			))
+
+			By("Removing every group")
+			workspace.Spec.Groups = nil
+			Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
+			executeReconcile()
+
+			for _, role := range []tenantv1alpha1.MemberRole{tenantv1alpha1.MemberRoleEdit, tenantv1alpha1.MemberRoleView} {
+				var rb rbacv1.RoleBinding
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: ws.WorkspaceRoleBindingName(role), Namespace: namespaceName}, &rb)
+				Expect(errors.IsNotFound(err)).To(BeTrue(), "the %s RoleBinding must go with its last group", role)
+			}
+			Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(userSubject(adminUser)))
+
+			fetchResource(workspace, resourceName, "")
+			Expect(workspace.Status.RoleBindingRefs).To(ConsistOf(
+				tenantv1alpha1.ResourceReference{Name: ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleAdmin), Namespace: namespaceName},
+			))
+		})
+
+		Context("without a group list", func() {
+			BeforeEach(func() {
+				workspace.Spec.Groups = nil
+				workspace.Spec.Members = append(workspace.Spec.Members,
+					tenantv1alpha1.WorkspaceMember{Role: tenantv1alpha1.MemberRoleView, Subject: viewUser})
+			})
+
+			It("should bind only the members, as User subjects", func() {
+				fullyReconcile()
+
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(userSubject(adminUser)))
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleView)).To(ConsistOf(userSubject(viewUser)))
+				var rb rbacv1.RoleBinding
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleEdit), Namespace: namespaceName}, &rb)
+				Expect(errors.IsNotFound(err)).To(BeTrue(), "a role nobody holds gets no RoleBinding")
+			})
+		})
+
+		Context("with a ServiceAccount member in a group's role", func() {
+			// The member's subject is mirrored into a label key, so it must be
+			// label-safe.
+			const reporterSA = "ci-reporter"
+
+			BeforeEach(func() {
+				workspace.Spec.Members = append(workspace.Spec.Members, tenantv1alpha1.WorkspaceMember{
+					Role: tenantv1alpha1.MemberRoleView, Subject: reporterSA, ServiceAccount: true,
+				})
+			})
+
+			// A ServiceAccount member is bound as a User subject, like any other
+			// member; a group in the same role only adds a subject beside it.
+			It("should bind both the ServiceAccount member and the group", func() {
+				fullyReconcile()
+
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleView)).To(ConsistOf(
+					userSubject(reporterSA), groupSubject("oidc:auditors")))
+			})
+
+			It("should keep the ServiceAccount member out of Harbor", func() {
+				fullyReconcile()
+
+				Expect(harborFake.desiredMembers).NotTo(ContainElement(
+					HaveField("Name", reporterSA)))
+			})
+		})
+
+		Context("in Harbor", func() {
+			// Harbor matches a group member against the token's groups claim,
+			// which carries the bare client role name, so no prefix is added.
+			It("should add each group as a group member under its own name", func() {
+				fullyReconcile()
+
+				Expect(harborFake.desiredMembers).To(ConsistOf(
+					harbor.ProjectMember{Kind: harbor.MemberUser, Name: adminUser, RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: adminGroup, RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
+				))
+			})
+
+			It("should follow a group's new role and its removal", func() {
+				fullyReconcile()
+
+				fetchResource(workspace, resourceName, "")
+				workspace.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+					{Name: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
+					{Name: editGroup, Role: tenantv1alpha1.MemberRoleView},
+				}
+				Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
+				executeReconcile()
+
+				Expect(harborFake.desiredMembers).To(ConsistOf(
+					harbor.ProjectMember{Kind: harbor.MemberUser, Name: adminUser, RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: adminGroup, RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleGuest},
+				))
+			})
+
+			// The client syncs every other member past one Harbor rejects; the
+			// workspace must likewise reconcile on, so access granted or revoked in
+			// the cluster does not wait on Harbor.
+			It("should reconcile past a group Harbor rejects, name it on Ready, and recover on retry", func() {
+				rejected := harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper}
+				harborFake.failedMembers = []harbor.MemberFailure{{
+					Member: rejected,
+					Err:    goerrors.New(`adding group "dev-team": adding project member: unexpected status 500`),
+				}}
+
+				nsName := types.NamespacedName{Name: resourceName}
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nsName})
+				Expect(err).To(HaveOccurred(), "the failure goes back to controller-runtime for a retry")
+
+				By("Still binding the groups in the cluster")
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
+					groupSubject("oidc:dev-team")))
+
+				fetchResource(workspace, resourceName, "")
+				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
+				Expect(readyCond).NotTo(BeNil())
+				Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
+				Expect(readyCond.Message).To(ContainSubstring(`group "dev-team"`))
+
+				By("Retrying once Harbor accepts the group")
+				harborFake.failedMembers = nil
+				executeReconcile()
+
+				fetchResource(workspace, resourceName, "")
+				readyCond = apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
+				Expect(readyCond).NotTo(BeNil())
+				Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
+			})
+		})
+
+		Context("with GroupPrefix set in the global config", func() {
+			BeforeEach(func() {
+				applyOperatorConfig(map[string]string{ws.GroupPrefixKey: "corp-sso:"})
+			})
+
+			It("should bind the groups under the configured prefix", func() {
+				fullyReconcile()
+
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
+					groupSubject("corp-sso:dev-team")))
+
+				By("Falling back to the default prefix when the key is cleared")
+				applyOperatorConfig(map[string]string{ws.GroupPrefixKey: ""})
+				executeReconcile()
+
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
+					groupSubject("oidc:dev-team")))
+			})
 		})
 	})
 
@@ -578,6 +790,14 @@ var _ = Describe("Workspace Controller", func() {
 			refs := []metav1.OwnerReference{{UID: uid}}
 			Expect(ws.IsOwned(refs, uid)).To(BeTrue())
 			Expect(ws.IsOwned(refs, "other")).To(BeFalse())
+		})
+
+		// Existing clusters already hold RoleBindings under these names; a new
+		// name would leave the old binding behind, still granting the role.
+		It("should keep the role RoleBinding names stable", func() {
+			Expect(ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleAdmin)).To(Equal("workspace-role-binding-admin"))
+			Expect(ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleEdit)).To(Equal("workspace-role-binding-edit"))
+			Expect(ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleView)).To(Equal("workspace-role-binding-view"))
 		})
 	})
 })
