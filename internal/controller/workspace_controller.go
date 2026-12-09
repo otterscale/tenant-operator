@@ -94,6 +94,10 @@ func (r *WorkspaceReconciler) harborClient(creds *workspace.HarborCredentials) h
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=helmrepositories,verbs=get;list;watch;create;update;patch;delete
 
+// reasonHarborMembersFailed is the Ready condition reason, and the Warning
+// event reason, of a pass that left Harbor project members out of sync.
+const reasonHarborMembersFailed = "HarborMembersFailed"
+
 // missingHarborMembersRequeue bounds how long a member waits to be added after
 // Harbor provisions their user on first OIDC login.
 const missingHarborMembersRequeue = 5 * time.Minute
@@ -138,14 +142,17 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
-	// Members Harbor did not accept are retried with controller-runtime's
-	// backoff, like any other failure; the status already names them.
+	// Members whose sync failed are retried with controller-runtime's backoff,
+	// like any other failure. The status already names them; the Warning event
+	// carries why, as handleReconcileError does for a failure of the whole pass.
 	if len(harborMembers.Failed) > 0 {
 		errs := make([]error, 0, len(harborMembers.Failed))
 		for _, f := range harborMembers.Failed {
 			errs = append(errs, f.Err)
 		}
-		return ctrl.Result{}, fmt.Errorf("syncing Harbor project members: %w", errors.Join(errs...))
+		err := fmt.Errorf("syncing Harbor project members: %w", errors.Join(errs...))
+		r.eventf(&w, corev1.EventTypeWarning, reasonHarborMembersFailed, err.Error())
+		return ctrl.Result{}, err
 	}
 
 	// There is no watch on Harbor users, so a timed requeue is the only way
@@ -230,12 +237,22 @@ func (r *WorkspaceReconciler) handleReconcileError(ctx context.Context, w *tenan
 	return ctrl.Result{}, err
 }
 
+// maxEventNoteBytes is the longest event note the API server accepts.
+const maxEventNoteBytes = 1024
+
 // eventf records an event whose note is already assembled.
 //
 // EventRecorder.Eventf treats note as a format string, so an error text passed
 // straight through would render its %-verbs as %!s(MISSING) — and Harbor error
 // notes carry percent-encoded response bodies. Hence the %s placeholder.
+//
+// The API server rejects a note over maxEventNoteBytes and the event is then
+// lost, so a longer message is cut short.
 func (r *WorkspaceReconciler) eventf(w *tenantv1alpha1.Workspace, eventType, reason, message string) {
+	if len(message) > maxEventNoteBytes {
+		const ellipsis = "..."
+		message = strings.ToValidUTF8(message[:maxEventNoteBytes-len(ellipsis)], "") + ellipsis
+	}
 	r.Recorder.Eventf(w, nil, eventType, reason, "Reconcile", "%s", message)
 }
 
@@ -513,7 +530,7 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 			failed = append(failed, f.Member.String())
 		}
 		readyCondition.Status = metav1.ConditionFalse
-		readyCondition.Reason = "HarborMembersFailed"
+		readyCondition.Reason = reasonHarborMembersFailed
 		readyCondition.Message = fmt.Sprintf("Harbor did not accept these members, retrying: %s",
 			strings.Join(failed, ", "))
 		if pending != "" {
@@ -539,8 +556,12 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 			return fmt.Errorf("patching Workspace status: %w", err)
 		}
 		log.FromContext(ctx).Info("Workspace status updated")
-		r.Recorder.Eventf(w, nil, corev1.EventTypeNormal, "Reconciled", "Reconcile",
-			"Workspace resources reconciled for namespace %s", w.Spec.Namespace)
+		// A pass whose member sync failed gets a Warning from Reconcile instead;
+		// "Reconciled" beside it would read as success.
+		if len(harborMembers.Failed) == 0 {
+			r.Recorder.Eventf(w, nil, corev1.EventTypeNormal, "Reconciled", "Reconcile",
+				"Workspace resources reconciled for namespace %s", w.Spec.Namespace)
+		}
 	}
 
 	return nil

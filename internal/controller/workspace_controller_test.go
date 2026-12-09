@@ -19,8 +19,11 @@ package controller
 import (
 	"context"
 	goerrors "errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -722,6 +725,60 @@ var _ = Describe("Workspace Controller", func() {
 				readyCond = apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
 				Expect(readyCond).NotTo(BeNil())
 				Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
+			})
+		})
+
+		Context("when the Harbor member sync fails", func() {
+			reconcileExpectingFailure := func() {
+				nsName := types.NamespacedName{Name: resourceName}
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nsName})
+				Expect(err).To(HaveOccurred(), "the failure goes back to controller-runtime for a retry")
+			}
+
+			// The status flips to Ready=False on this pass. A "Reconciled" event
+			// for that flip would read as success, and the failure would then
+			// show in no event at all.
+			It("should record one Warning carrying the failure, and no Reconciled event", func() {
+				recorder := events.NewFakeRecorder(10)
+				reconciler.Recorder = recorder
+				harborFake.failedMembers = []harbor.MemberFailure{{
+					Member: harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
+					Err:    goerrors.New(`adding group "dev-team": adding project member: unexpected status 500`),
+				}}
+
+				reconcileExpectingFailure()
+
+				Expect(recorder.Events).To(HaveLen(1))
+				var note string
+				Expect(recorder.Events).To(Receive(&note))
+				Expect(note).To(HavePrefix("Warning HarborMembersFailed "))
+				Expect(note).To(ContainSubstring(`adding group "dev-team": adding project member: unexpected status 500`))
+			})
+
+			// The API server rejects an event whose note is over 1024 bytes
+			// ("can have at most 1024 characters", measured on the envtest API
+			// server), and a rejected event is lost. Each Harbor answer can be
+			// 512 bytes long, so a few failures are enough to get there.
+			It("should keep the Warning within what the API server accepts", func() {
+				recorder := events.NewFakeRecorder(10)
+				reconciler.Recorder = recorder
+				harborAnswer := strings.Repeat("é", 256)
+				for _, name := range []string{adminGroup, editGroup, viewGroup} {
+					harborFake.failedMembers = append(harborFake.failedMembers, harbor.MemberFailure{
+						Member: harbor.ProjectMember{Kind: harbor.MemberGroup, Name: name, RoleID: harbor.RoleGuest},
+						Err:    fmt.Errorf("adding group %q: unexpected status 500: %s", name, harborAnswer),
+					})
+				}
+
+				reconcileExpectingFailure()
+
+				var note string
+				Expect(recorder.Events).To(Receive(&note))
+				note, found := strings.CutPrefix(note, "Warning HarborMembersFailed ")
+				Expect(found).To(BeTrue())
+				Expect(len(note)).To(BeNumerically("<=", 1024))
+				Expect(utf8.ValidString(note)).To(BeTrue(), "the cut must not split a character")
+				Expect(note).To(ContainSubstring(`adding group "ops-leads": unexpected status 500`))
 			})
 		})
 
