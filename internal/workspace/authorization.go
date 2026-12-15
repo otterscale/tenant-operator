@@ -23,6 +23,7 @@ import (
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/validate/content"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -66,6 +67,7 @@ func AuthorizeCreation(ctx context.Context, c client.Client, userInfo authentica
 // Allowed callers, checked cheapest-first:
 //   - Members of a privileged group
 //   - A member whose role is "admin" in the old spec
+//   - A user in a group whose role is "admin" in the old spec (see isWorkspaceGroupAdmin)
 //   - A user the cluster authorizer grants cluster-wide access (see hasClusterWideAccess)
 //
 // The operator itself needs no exemption: it only patches the workspaces/status
@@ -79,6 +81,13 @@ func AuthorizeModification(ctx context.Context, c client.Client, userInfo authen
 		return nil
 	}
 
+	// A failed group check admits nobody but does not stop the cluster-wide
+	// check: a cluster admin is not held up by the operator config.
+	groupAdmin, groupErr := isWorkspaceGroupAdmin(ctx, c, userInfo, workspace)
+	if groupAdmin {
+		return nil
+	}
+
 	ok, err := hasClusterWideAccess(ctx, c, userInfo)
 	if err != nil {
 		return fmt.Errorf("failed to check cluster-wide access: %w", err)
@@ -87,7 +96,10 @@ func AuthorizeModification(ctx context.Context, c client.Client, userInfo authen
 		return nil
 	}
 
-	return fmt.Errorf("only users with the 'admin' role defined in this workspace can modify or delete it")
+	if groupErr != nil {
+		return fmt.Errorf("failed to check workspace group roles: %w", groupErr)
+	}
+	return fmt.Errorf("only users with the 'admin' role defined in this workspace, as a member or through a group, can modify or delete it")
 }
 
 // hasClusterWideAccess reports whether the cluster authorizer grants the user
@@ -155,6 +167,30 @@ func ValidateWorkspaceName(name string) error {
 		return fmt.Errorf("workspace metadata.name must be no more than %d bytes", content.LabelValueMaxLength)
 	}
 	return nil
+}
+
+// isWorkspaceGroupAdmin reports whether one of the user's groups is a Group
+// subject of workspace's admin RoleBinding, as roleSubjects names it. The
+// operator config is read only when workspace has an admin group, so a
+// workspace without one never fails on it.
+func isWorkspaceGroupAdmin(ctx context.Context, c client.Client, userInfo authenticationv1.UserInfo, workspace *tenantv1alpha1.Workspace) (bool, error) {
+	hasAdminGroup := slices.ContainsFunc(workspace.Spec.Groups, func(g tenantv1alpha1.WorkspaceGroup) bool {
+		return g.Role == tenantv1alpha1.MemberRoleAdmin
+	})
+	if !hasAdminGroup {
+		return false, nil
+	}
+
+	prefix, err := OperatorGroupPrefix(ctx, c)
+	if err != nil {
+		return false, err
+	}
+	for _, subject := range roleSubjects(workspace, prefix)[tenantv1alpha1.MemberRoleAdmin] {
+		if subject.Kind == rbacv1.GroupKind && slices.Contains(userInfo.Groups, subject.Name) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func isWorkspaceAdmin(username string, workspace *tenantv1alpha1.Workspace) bool {

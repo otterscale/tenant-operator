@@ -146,7 +146,8 @@ var _ = BeforeSuite(func() {
 	applyManifest(filepath.Join("..", "..", "config", "rbac", "workspace_binding.yaml"))
 
 	// The Harbor credentials Secret is a prerequisite: without it reconcile fails
-	// before reaching any other resource. Specs pair this with a fake
+	// once the namespace and the RoleBindings are synced, before it reaches any
+	// other resource. Specs pair this with a fake
 	// harbor.Client, so the values are never dialled.
 	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
 		Name: ws.OperatorNamespace,

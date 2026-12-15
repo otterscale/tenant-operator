@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -307,6 +309,72 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 		})
 	})
 
+	// The caller's groups reach the webhook as the API server reports them:
+	// already prefixed, next to the groups every authenticated user is in.
+	Context("Admission Policy - Update/Delete Authorization through a group", func() {
+		var (
+			groupAdminClient  client.Client
+			groupEditorClient client.Client
+		)
+
+		BeforeEach(func() {
+			workspace = &tenantv1alpha1.Workspace{
+				Name: resourceName,
+				Spec: tenantv1alpha1.WorkspaceSpec{
+					Namespace: string(uuid.NewUUID()),
+					Members: []tenantv1alpha1.WorkspaceMember{
+						{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "admin-user"},
+					},
+					Groups: []tenantv1alpha1.WorkspaceGroup{
+						{Subject: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin},
+						{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, workspace)).To(Succeed())
+
+			groupAdminClient = createImpersonatedClient("dave", []string{"system:authenticated", "oidc:dev-admins"})
+			groupEditorClient = createImpersonatedClient("dave", []string{"system:authenticated", "oidc:dev-team"})
+		})
+
+		It("should allow a member of an admin group to update workspace", func() {
+			var w tenantv1alpha1.Workspace
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName}, &w)).To(Succeed())
+
+			w.Spec.NetworkIsolation.Enabled = true
+			Expect(groupAdminClient.Update(ctx, &w)).To(Succeed())
+		})
+
+		It("should allow a member of an admin group to delete workspace", func() {
+			var w tenantv1alpha1.Workspace
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName}, &w)).To(Succeed())
+
+			Expect(groupAdminClient.Delete(ctx, &w)).To(Succeed())
+
+			// Already gone; keep AfterEach from deleting it again.
+			workspace = nil
+		})
+
+		It("should deny a member of an edit group from updating workspace", func() {
+			var w tenantv1alpha1.Workspace
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName}, &w)).To(Succeed())
+
+			w.Spec.NetworkIsolation.Enabled = true
+			err := groupEditorClient.Update(ctx, &w)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("only users with the 'admin' role"))
+		})
+
+		It("should deny a member of an edit group from deleting workspace", func() {
+			var w tenantv1alpha1.Workspace
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName}, &w)).To(Succeed())
+
+			err := groupEditorClient.Delete(ctx, &w)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("only users with the 'admin' role"))
+		})
+	})
+
 	Context("CRD CEL Validations", func() {
 		It("should reject a Workspace with no admin member", func() {
 			workspace = &tenantv1alpha1.Workspace{
@@ -356,6 +424,162 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.networkIsolation.allowedNamespaces[0]"))
 			Expect(err.Error()).To(ContainSubstring("should match '^([a-z0-9]"))
+		})
+	})
+
+	Context("CRD Group List Validations", func() {
+		workspaceWithGroups := func(groups ...tenantv1alpha1.WorkspaceGroup) *tenantv1alpha1.Workspace {
+			return &tenantv1alpha1.Workspace{
+				Name: resourceName,
+				Spec: tenantv1alpha1.WorkspaceSpec{
+					Namespace: string(uuid.NewUUID()),
+					Members: []tenantv1alpha1.WorkspaceMember{
+						{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "admin-user"},
+					},
+					Groups: groups,
+				},
+			}
+		}
+
+		// Group subjects are identity-provider names, not Kubernetes object names,
+		// and Keycloak caps a client role name at 255 characters.
+		It("should accept any non-empty subject up to 255 characters", func() {
+			workspace = workspaceWithGroups(
+				tenantv1alpha1.WorkspaceGroup{Subject: "R&D Team/中文_01", Role: tenantv1alpha1.MemberRoleEdit},
+				tenantv1alpha1.WorkspaceGroup{Subject: strings.Repeat("g", 255), Role: tenantv1alpha1.MemberRoleView},
+			)
+			Expect(k8sClient.Create(ctx, workspace)).To(Succeed())
+		})
+
+		It("should reject an empty group subject, naming the entry", func() {
+			workspace = workspaceWithGroups(
+				tenantv1alpha1.WorkspaceGroup{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+				tenantv1alpha1.WorkspaceGroup{Subject: "", Role: tenantv1alpha1.MemberRoleView},
+			)
+			err := k8sClient.Create(ctx, workspace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.groups[1].subject"))
+			Expect(err.Error()).To(ContainSubstring("at least 1 chars long"))
+		})
+
+		// A subject with stray whitespace never matches the name in the token, so it
+		// would silently grant nothing.
+		DescribeTable("should reject a blank or whitespace-padded group subject, naming the entry",
+			func(name string) {
+				workspace = workspaceWithGroups(
+					tenantv1alpha1.WorkspaceGroup{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+					tenantv1alpha1.WorkspaceGroup{Subject: name, Role: tenantv1alpha1.MemberRoleView},
+				)
+				err := k8sClient.Create(ctx, workspace)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("spec.groups[1].subject"))
+				Expect(err.Error()).To(ContainSubstring("group subject must not be blank or start or end with whitespace"))
+			},
+			Entry("only spaces", "   "),
+			Entry("only a tab", "\t"),
+			Entry("a leading space", " dev-ops"),
+			Entry("a trailing space", "dev-ops "),
+			Entry("a trailing newline", "dev-ops\n"),
+			// Unicode whitespace counts too, as in Go's strings.TrimSpace.
+			Entry("a leading ideographic space", "　dev-ops"),
+		)
+
+		It("should reject a group role other than admin, edit or view, naming the entry", func() {
+			workspace = workspaceWithGroups(
+				tenantv1alpha1.WorkspaceGroup{Subject: "ops-leads", Role: tenantv1alpha1.MemberRoleAdmin},
+				tenantv1alpha1.WorkspaceGroup{Subject: "dev-team", Role: "owner"},
+			)
+			err := k8sClient.Create(ctx, workspace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.groups[1].role"))
+			Expect(err.Error()).To(ContainSubstring(`Unsupported value: "owner"`))
+		})
+
+		It("should reject more than 256 groups", func() {
+			groups := make([]tenantv1alpha1.WorkspaceGroup, 257)
+			for i := range groups {
+				groups[i] = tenantv1alpha1.WorkspaceGroup{Subject: fmt.Sprintf("group-%d", i), Role: tenantv1alpha1.MemberRoleView}
+			}
+			workspace = workspaceWithGroups(groups...)
+			err := k8sClient.Create(ctx, workspace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.groups"))
+			Expect(err.Error()).To(ContainSubstring("must have at most 256 items"))
+		})
+
+		It("should reject a group subject over 255 characters, naming the entry", func() {
+			workspace = workspaceWithGroups(
+				tenantv1alpha1.WorkspaceGroup{Subject: strings.Repeat("g", 256), Role: tenantv1alpha1.MemberRoleEdit},
+			)
+			err := k8sClient.Create(ctx, workspace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.groups[0].subject"))
+			Expect(err.Error()).To(ContainSubstring("may not be more than 255"))
+		})
+
+		// Two entries for one subject would grant it two contradictory roles.
+		It("should reject a group subject listed twice, naming the duplicate", func() {
+			workspace = workspaceWithGroups(
+				tenantv1alpha1.WorkspaceGroup{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+				tenantv1alpha1.WorkspaceGroup{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleView},
+			)
+			err := k8sClient.Create(ctx, workspace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.groups[1]"))
+			Expect(err.Error()).To(ContainSubstring("Duplicate value"))
+			Expect(err.Error()).To(ContainSubstring("dev-team"))
+		})
+
+		It("should reject an update that lists a group subject twice", func() {
+			workspace = workspaceWithGroups(
+				tenantv1alpha1.WorkspaceGroup{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+			)
+			Expect(k8sClient.Create(ctx, workspace)).To(Succeed())
+
+			workspace.Spec.Groups = append(workspace.Spec.Groups,
+				tenantv1alpha1.WorkspaceGroup{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleAdmin})
+			err := k8sClient.Update(ctx, workspace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("Duplicate value"))
+		})
+
+		// The operator adds the group prefix, so a subject that already has it
+		// would be bound under the prefix twice and match nobody. The prefix is
+		// operator config, so the webhook refuses it rather than a CRD rule.
+		It("should reject a group subject that already carries the group prefix, naming the entry", func() {
+			workspace = workspaceWithGroups(
+				tenantv1alpha1.WorkspaceGroup{Subject: "ops-leads", Role: tenantv1alpha1.MemberRoleAdmin},
+				tenantv1alpha1.WorkspaceGroup{Subject: "oidc:dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+			)
+			err := k8sClient.Create(ctx, workspace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(`spec.groups[1].subject "oidc:dev-team"`))
+			Expect(err.Error()).To(ContainSubstring("without the prefix"))
+		})
+
+		It("should reject an update that adds a group subject with the group prefix", func() {
+			workspace = workspaceWithGroups(
+				tenantv1alpha1.WorkspaceGroup{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+			)
+			Expect(k8sClient.Create(ctx, workspace)).To(Succeed())
+
+			workspace.Spec.Groups = append(workspace.Spec.Groups,
+				tenantv1alpha1.WorkspaceGroup{Subject: "oidc:auditors", Role: tenantv1alpha1.MemberRoleView})
+			err := k8sClient.Update(ctx, workspace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(`spec.groups[1].subject "oidc:auditors"`))
+		})
+
+		It("should reject a Workspace whose only admin is a group", func() {
+			workspace = workspaceWithGroups(
+				tenantv1alpha1.WorkspaceGroup{Subject: "ops-leads", Role: tenantv1alpha1.MemberRoleAdmin},
+			)
+			workspace.Spec.Members = []tenantv1alpha1.WorkspaceMember{
+				{Role: tenantv1alpha1.MemberRoleView, Subject: "view-user"},
+			}
+			err := k8sClient.Create(ctx, workspace)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("at least one workspace member must have role 'admin'"))
 		})
 	})
 

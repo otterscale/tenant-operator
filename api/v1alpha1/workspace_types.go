@@ -22,8 +22,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// MemberRole determines the RBAC permissions a member is granted in the target
-// namespace.
+// MemberRole determines the RBAC permissions a member or group is granted in
+// the workspace namespace.
 //
 // Each role name is also the ClusterRole bound in the workspace namespace, so
 // adding a role means updating three places that cannot be derived from these
@@ -50,7 +50,7 @@ func AllMemberRoles() []MemberRole {
 
 // WorkspaceMember defines a single member entity associated with a workspace.
 type WorkspaceMember struct {
-	// Role defines the authorization level (Admin, Edit, View).
+	// Role defines the authorization level (admin, edit, view).
 	// +required
 	Role MemberRole `json:"role"`
 
@@ -71,6 +71,38 @@ type WorkspaceMember struct {
 	// rather than a human user.
 	// +optional
 	ServiceAccount bool `json:"serviceAccount,omitempty"`
+}
+
+// WorkspaceGroup grants a role to everyone who belongs to a group.
+type WorkspaceGroup struct {
+	// The field is called Subject, as WorkspaceMember's is, because both become
+	// the name of a RoleBinding subject: of kind User there, of kind Group here.
+	// The operator binds the group as the Kubernetes group GroupPrefix + Subject,
+	// GroupPrefix being a tenant-operator-config key (see GroupPrefixKey in
+	// internal/workspace), and adds Subject itself as a group member of the
+	// workspace's Harbor project. MaxLength is Keycloak's limit on a client role
+	// name, which is what OtterScale uses as the subject. The trim rule is there
+	// because a subject with surrounding whitespace never equals the group in a
+	// token, so it would grant nothing without an error; it is a CEL rule rather
+	// than a Pattern because clients may evaluate Patterns with a regex dialect
+	// lacking Unicode whitespace classes, and its cost is what makes Groups need a
+	// MaxItems.
+
+	// Subject is the group's name as the identity provider issues it, without a
+	// prefix: in OtterScale, a client role of the dashboard's Keycloak client.
+	// Any characters are allowed, but not leading or trailing whitespace, and
+	// admission refuses a subject that starts with the operator's group prefix.
+	// The subject is not checked against the identity provider, so one nobody
+	// belongs to grants nothing.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:XValidation:rule="self == self.trim()",message="group subject must not be blank or start or end with whitespace"
+	// +required
+	Subject string `json:"subject"`
+
+	// Role defines the authorization level (admin, edit, view).
+	// +required
+	Role MemberRole `json:"role"`
 }
 
 // NetworkIsolationSpec configures the workspace's ingress restrictions, enforced
@@ -95,8 +127,8 @@ type NetworkIsolationSpec struct {
 	AllowedNamespaces []string `json:"allowedNamespaces,omitempty"`
 }
 
-// WorkspaceSpec defines the desired state of the Workspace: its members,
-// resource constraints and network security settings.
+// WorkspaceSpec defines the desired state of the Workspace: its members and
+// groups, resource constraints and network security settings.
 type WorkspaceSpec struct {
 	// Namespace is the Kubernetes Namespace created for this workspace, and must
 	// be unique across all Workspaces.
@@ -114,6 +146,15 @@ type WorkspaceSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self.exists(u, u.role == 'admin')",message="at least one workspace member must have role 'admin'"
 	// +required
 	Members []WorkspaceMember `json:"members"`
+
+	// Groups is the list of groups granted access to this workspace, in addition
+	// to Members. Each subject may appear only once. A group with the admin role
+	// does not count as the admin that Members must include.
+	// +listType=map
+	// +listMapKey=subject
+	// +kubebuilder:validation:MaxItems=256
+	// +optional
+	Groups []WorkspaceGroup `json:"groups,omitempty"`
 
 	// ResourceQuota defines the resource constraints applied to the namespace.
 	// +optional
@@ -160,7 +201,8 @@ type WorkspaceStatus struct {
 	// +optional
 	LimitRangeRef *ResourceReference `json:"limitRangeRef,omitempty"`
 
-	// RoleBindingRefs references the RBAC RoleBindings created for the members.
+	// RoleBindingRefs references the RBAC RoleBindings created for the members
+	// and groups.
 	// +listType=map
 	// +listMapKey=name
 	// +optional

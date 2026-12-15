@@ -94,6 +94,10 @@ func (r *WorkspaceReconciler) harborClient(creds *workspace.HarborCredentials) h
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=helmrepositories,verbs=get;list;watch;create;update;patch;delete
 
+// reasonHarborMembersFailed is the Ready condition reason, and the Warning
+// event reason, of a pass that left Harbor project members out of sync.
+const reasonHarborMembersFailed = "HarborMembersFailed"
+
 // missingHarborMembersRequeue bounds how long a member waits to be added after
 // Harbor provisions their user on first OIDC login.
 const missingHarborMembersRequeue = 5 * time.Minute
@@ -129,18 +133,31 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, nil
 	}
 
-	missingHarborMembers, err := r.reconcileResources(ctx, &w)
+	harborMembers, err := r.reconcileResources(ctx, &w)
 	if err != nil {
 		return r.handleReconcileError(ctx, &w, err)
 	}
 
-	if err := r.updateStatus(ctx, &w, missingHarborMembers); err != nil {
+	if err := r.updateStatus(ctx, &w, harborMembers); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// Members whose sync failed are retried with controller-runtime's backoff,
+	// like any other failure. The status already names them; the Warning event
+	// carries why, as handleReconcileError does for a failure of the whole pass.
+	if len(harborMembers.Failed) > 0 {
+		errs := make([]error, 0, len(harborMembers.Failed))
+		for _, f := range harborMembers.Failed {
+			errs = append(errs, f.Err)
+		}
+		err := fmt.Errorf("syncing Harbor project members: %w", errors.Join(errs...))
+		r.eventf(&w, corev1.EventTypeWarning, reasonHarborMembersFailed, err.Error())
 		return ctrl.Result{}, err
 	}
 
 	// There is no watch on Harbor users, so a timed requeue is the only way
 	// pending members get picked up without a spec change.
-	if len(missingHarborMembers) > 0 {
+	if len(harborMembers.MissingUsers) > 0 {
 		return ctrl.Result{RequeueAfter: missingHarborMembersRequeue}, nil
 	}
 
@@ -148,45 +165,48 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 }
 
 // reconcileResources orchestrates the domain-level resource sync in order.
-// Returns the members whose Harbor user accounts do not yet exist.
-func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv1alpha1.Workspace) ([]string, error) {
+// Returns the Harbor members the sync left out of line.
+func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv1alpha1.Workspace) (harbor.MemberSync, error) {
 	if err := workspace.ReconcileNamespace(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
+	}
+	// Ahead of everything that needs Harbor: a group or member taken out of the
+	// spec must lose its access in the namespace while Harbor is down, rejects
+	// the credentials, or has no credentials Secret yet.
+	if err := workspace.ReconcileRoleBindings(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
+		return harbor.MemberSync{}, err
 	}
 	// Read per reconcile rather than at startup, so rotating the credentials
 	// takes effect without a restart.
 	creds, err := workspace.OperatorHarborCredentials(ctx, r.Client)
 	if err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
-	missingHarborMembers, err := workspace.ReconcileHarbor(
+	harborMembers, err := workspace.ReconcileHarbor(
 		ctx, r.Client, r.Scheme, w, r.Version, r.harborClient(creds), creds.URL)
 	if err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 	if err := workspace.ReconcileHelmRepository(ctx, r.Client, r.Scheme, w, r.Version, creds.URL); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 
-	if err := workspace.ReconcileRoleBindings(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
-	}
 	if err := workspace.ReconcileServiceAccount(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 	if err := workspace.ReconcileTokenReviewer(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 	if err := workspace.ReconcileResourceQuota(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 	if err := workspace.ReconcileLimitRange(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
 	if err := workspace.ReconcileNetworkIsolation(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
-	return missingHarborMembers, nil
+	return harborMembers, nil
 }
 
 // handleReconcileError categorizes errors and updates status accordingly.
@@ -220,12 +240,22 @@ func (r *WorkspaceReconciler) handleReconcileError(ctx context.Context, w *tenan
 	return ctrl.Result{}, err
 }
 
+// maxEventNoteBytes is the longest event note the API server accepts.
+const maxEventNoteBytes = 1024
+
 // eventf records an event whose note is already assembled.
 //
 // EventRecorder.Eventf treats note as a format string, so an error text passed
 // straight through would render its %-verbs as %!s(MISSING) — and Harbor error
 // notes carry percent-encoded response bodies. Hence the %s placeholder.
+//
+// The API server rejects a note over maxEventNoteBytes and the event is then
+// lost, so a longer message is cut short.
 func (r *WorkspaceReconciler) eventf(w *tenantv1alpha1.Workspace, eventType, reason, message string) {
+	if len(message) > maxEventNoteBytes {
+		const ellipsis = "..."
+		message = strings.ToValidUTF8(message[:maxEventNoteBytes-len(ellipsis)], "") + ellipsis
+	}
 	r.Recorder.Eventf(w, nil, eventType, reason, "Reconcile", "%s", message)
 }
 
@@ -418,9 +448,10 @@ func (r *WorkspaceReconciler) allWorkspaceRequests(ctx context.Context) []reconc
 }
 
 // updateStatus computes the status from the observed state and patches it.
-// A non-empty missingHarborMembers sets Ready=False with reason
-// HarborMembersPending so the partial state is visible to users.
-func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha1.Workspace, missingHarborMembers []string) error {
+// Harbor members left out of line set Ready=False so the partial state is
+// visible to users: HarborMembersFailed when the sync of some failed, else
+// HarborMembersPending when some users have no Harbor account yet.
+func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha1.Workspace, harborMembers harbor.MemberSync) error {
 	newStatus := w.Status.DeepCopy()
 	newStatus.ObservedGeneration = w.Generation
 
@@ -428,20 +459,13 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 		Name: w.Spec.Namespace,
 	}
 
-	// Deterministic order, to prevent status flapping.
-	rolesInUse := make(map[tenantv1alpha1.MemberRole]bool)
-	for _, m := range w.Spec.Members {
-		rolesInUse[m.Role] = true
-	}
-
+	// HeldRoles has a deterministic order, which prevents status flapping.
 	newStatus.RoleBindingRefs = nil
-	for _, role := range tenantv1alpha1.AllMemberRoles() {
-		if rolesInUse[role] {
-			newStatus.RoleBindingRefs = append(newStatus.RoleBindingRefs, tenantv1alpha1.ResourceReference{
-				Name:      workspace.RoleBindingName + "-" + string(role),
-				Namespace: w.Spec.Namespace,
-			})
-		}
+	for _, role := range workspace.HeldRoles(w) {
+		newStatus.RoleBindingRefs = append(newStatus.RoleBindingRefs, tenantv1alpha1.ResourceReference{
+			Name:      workspace.WorkspaceRoleBindingName(role),
+			Namespace: w.Spec.Namespace,
+		})
 	}
 
 	if w.Spec.ResourceQuota != nil {
@@ -495,13 +519,22 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 		Message:            "Workspace resources are successfully reconciled",
 		ObservedGeneration: w.Generation,
 	}
-	if len(missingHarborMembers) > 0 {
+	pending := ""
+	if len(harborMembers.MissingUsers) > 0 {
+		pending = "Waiting for Harbor users to be provisioned: " + firstFewNames(harborMembers.MissingUsers)
+	}
+	switch {
+	case len(harborMembers.Failed) > 0:
+		readyCondition.Status = metav1.ConditionFalse
+		readyCondition.Reason = reasonHarborMembersFailed
+		readyCondition.Message = failedHarborMembersMessage(harborMembers.Failed)
+		if pending != "" {
+			readyCondition.Message += ". " + pending
+		}
+	case pending != "":
 		readyCondition.Status = metav1.ConditionFalse
 		readyCondition.Reason = "HarborMembersPending"
-		readyCondition.Message = fmt.Sprintf(
-			"Waiting for Harbor users to be provisioned: %s",
-			strings.Join(missingHarborMembers, ", "),
-		)
+		readyCondition.Message = pending
 	}
 	meta.SetStatusCondition(&newStatus.Conditions, readyCondition)
 
@@ -518,9 +551,60 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 			return fmt.Errorf("patching Workspace status: %w", err)
 		}
 		log.FromContext(ctx).Info("Workspace status updated")
-		r.Recorder.Eventf(w, nil, corev1.EventTypeNormal, "Reconciled", "Reconcile",
-			"Workspace resources reconciled for namespace %s", w.Spec.Namespace)
+		// A pass whose member sync failed gets a Warning from Reconcile instead;
+		// "Reconciled" beside it would read as success.
+		if len(harborMembers.Failed) == 0 {
+			r.Recorder.Eventf(w, nil, corev1.EventTypeNormal, "Reconciled", "Reconcile",
+				"Workspace resources reconciled for namespace %s", w.Spec.Namespace)
+		}
 	}
 
 	return nil
+}
+
+// failedHarborMembersMessage names, for the Ready condition, the members whose
+// sync failed. Only the names go here; what went wrong is in the Warning event
+// and in the reconcile error logged for the retry.
+//
+// Removals are told apart because they mean the opposite for access: a member
+// not added or not re-roled lacks access the spec grants, while one not removed
+// keeps access the spec no longer grants.
+func failedHarborMembersMessage(failures []harbor.MemberFailure) string {
+	notSynced := make([]string, 0, len(failures))
+	notRemoved := make([]string, 0, len(failures))
+	for _, f := range failures {
+		if f.Operation == harbor.OperationRemove {
+			notRemoved = append(notRemoved, f.Member.String())
+		} else {
+			notSynced = append(notSynced, f.Member.String())
+		}
+	}
+
+	var sentences []string
+	if len(notSynced) > 0 {
+		sentences = append(sentences,
+			"Failed to add or re-role these Harbor project members, retrying: "+firstFewNames(notSynced))
+	}
+	if len(notRemoved) > 0 {
+		sentences = append(sentences,
+			"Failed to remove these Harbor project members, they still have access, retrying: "+
+				firstFewNames(notRemoved))
+	}
+	return strings.Join(sentences, ". ")
+}
+
+// maxNamesInConditionMessage bounds each list of names in the Ready condition
+// message. The CRD caps a condition message at 32768 characters and a name can
+// be 255 long, so a message naming every member of a large workspace would
+// make the status patch itself fail.
+const maxNamesInConditionMessage = 10
+
+// firstFewNames lists names for a condition message, giving the count and only
+// the first maxNamesInConditionMessage when there are more.
+func firstFewNames(names []string) string {
+	if len(names) <= maxNamesInConditionMessage {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%d in all, the first %d: %s", len(names), maxNamesInConditionMessage,
+		strings.Join(names[:maxNamesInConditionMessage], ", "))
 }
