@@ -742,7 +742,7 @@ func TestReconcileProjectMembers_FailureNamesItsOperation(t *testing.T) {
 		{OperationReRole, ProjectMember{Kind: MemberGroup, Name: "ops", RoleID: RoleDeveloper}},
 		{OperationRemove, ProjectMember{Kind: MemberUser, Name: "left-the-team", RoleID: RoleDeveloper}},
 	}
-	var got []failed
+	got := make([]failed, 0, len(result.Failed))
 	for _, f := range result.Failed {
 		got = append(got, failed{f.Operation, f.Member})
 	}
