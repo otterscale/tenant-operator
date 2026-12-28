@@ -372,7 +372,7 @@ func (r *WorkspaceReconciler) enqueueAllWorkspacesIf(matches func(client.Object)
 		if !matches(obj) {
 			return nil
 		}
-		return r.allWorkspaceRequests(ctx)
+		return r.allWorkspaceRequests(ctx, obj)
 	}
 }
 
@@ -427,10 +427,12 @@ func operatorSecretChangedPredicate() predicate.Funcs {
 
 // allWorkspaceRequests enqueues every Workspace, for watches on operator-wide
 // inputs where a single change affects all workspaces alike.
-func (r *WorkspaceReconciler) allWorkspaceRequests(ctx context.Context) []reconcile.Request {
+func (r *WorkspaceReconciler) allWorkspaceRequests(ctx context.Context, changed client.Object) []reconcile.Request {
 	var wsList tenantv1alpha1.WorkspaceList
 	if err := r.List(ctx, &wsList); err != nil {
-		log.FromContext(ctx).Error(err, "Failed to list Workspaces to reconcile after an operator-wide change")
+		log.FromContext(ctx).Error(err,
+			"Failed to list Workspaces after an operator-wide change; they keep the old value until their next reconcile",
+			"namespace", changed.GetNamespace(), "name", changed.GetName())
 		return nil
 	}
 

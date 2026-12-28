@@ -393,6 +393,26 @@ var _ = Describe("Workspace Controller", func() {
 				Name: "unrelated-config", Namespace: namespaceName,
 			})).To(BeEmpty())
 		})
+
+		It("should log which change reached no workspace, as nothing retries it", func() {
+			interceptReconcilerClient(interceptor.Funcs{
+				List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+					return goerrors.New("the cache is not synced")
+				},
+			})
+			var logs strings.Builder
+			ctx = log.IntoContext(ctx, zap.New(zap.WriteTo(&logs)))
+
+			Expect(reconciler.enqueueAllWorkspacesIf(ws.IsOperatorConfig)(ctx, &corev1.ConfigMap{
+				Name: ws.OperatorConfigName, Namespace: ws.OperatorNamespace,
+			})).To(BeEmpty())
+
+			Expect(logs.String()).To(And(
+				ContainSubstring("they keep the old value until their next reconcile"),
+				ContainSubstring(`"namespace":"otterscale-system","name":"tenant-operator-config"`),
+				ContainSubstring("the cache is not synced"),
+			))
+		})
 	})
 
 	Context("Namespace Conflict Handling", func() {
