@@ -706,7 +706,7 @@ type failedMember struct {
 }
 
 // assertFailures expects exactly these failures, in this order, each with an
-// error that names its member.
+// error of one line that names its member.
 func assertFailures(t *testing.T, sync MemberSync, want ...failedMember) {
 	t.Helper()
 	got := make([]failedMember, 0, len(sync.Failed))
@@ -714,6 +714,9 @@ func assertFailures(t *testing.T, sync MemberSync, want ...failedMember) {
 		got = append(got, failedMember{f.Operation, f.Member})
 		if !strings.Contains(f.Err.Error(), f.Member.String()) {
 			t.Errorf("error = %q, want it to name %s", f.Err, f.Member)
+		}
+		if strings.Contains(f.Err.Error(), "\n") {
+			t.Errorf("error = %q, want one line", f.Err)
 		}
 	}
 	if !slices.Equal(got, want) {
@@ -1415,4 +1418,13 @@ func TestBasicAuthIsSent(t *testing.T) {
 
 	c := NewClient(srv.URL, "robot$admin", "secret")
 	_ = c.EnsureProject(context.Background(), "any")
+}
+
+// Without a timeout of its own, a request to a Harbor that hangs would never
+// end, and with it the sync of every workspace.
+func TestNewClient_LimitsHowLongARequestWaits(t *testing.T) {
+	c := NewClient("https://harbor.example.com", "admin", "password").(*httpClient)
+	if c.httpClient.Timeout <= 0 {
+		t.Errorf("Timeout = %v, want a limit", c.httpClient.Timeout)
+	}
 }

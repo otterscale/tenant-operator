@@ -228,6 +228,22 @@ var _ = Describe("Workspace Controller", func() {
 		})
 	})
 
+	Context("Status Write Failure", func() {
+		It("should retry when only the final status cannot be written", func() {
+			interceptReconcilerClient(interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if len(obj.(*tenantv1alpha1.Workspace).Status.Conditions) > 0 {
+						return goerrors.New("the API server refused the status")
+					}
+					return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+				},
+			})
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{Name: resourceName})
+			Expect(err).To(MatchError(ContainSubstring("the API server refused the status")))
+		})
+	})
+
 	Context("Harbor Integration", func() {
 		It("should publish the Harbor refs once the resources exist", func() {
 			fullyReconcile()
@@ -1096,11 +1112,10 @@ var _ = Describe("Workspace Controller", func() {
 		})
 
 		Context("when Harbor cannot be used at all", func() {
-			dropAdminGroup := func() {
+			keepOnlyTheEditGroup := func() {
 				fetchResource(workspace, resourceName, "")
 				workspace.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
 					{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
-					{Subject: viewGroup, Role: tenantv1alpha1.MemberRoleView},
 				}
 				Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
 			}
@@ -1123,7 +1138,7 @@ var _ = Describe("Workspace Controller", func() {
 					userSubject(adminUser), groupSubject("oidc:ops-leads")))
 
 				harborFake.membersErr = goerrors.New("listing project members: unexpected status 503")
-				dropAdminGroup()
+				keepOnlyTheEditGroup()
 
 				Expect(reconcileError()).To(MatchError(ContainSubstring("unexpected status 503")))
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(userSubject(adminUser)))
@@ -1170,11 +1185,13 @@ var _ = Describe("Workspace Controller", func() {
 						Data:      secret.Data,
 					})).To(Succeed())
 				})
-				dropAdminGroup()
+				keepOnlyTheEditGroup()
 
 				Expect(reconcileError()).To(MatchError(ContainSubstring("reading Harbor credentials")))
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(userSubject(adminUser)))
 				expectReadyFalse("reading Harbor credentials")
+				Expect(workspace.Status.RoleBindingRefs).To(Equal(roleBindingRefs(
+					tenantv1alpha1.MemberRoleAdmin, tenantv1alpha1.MemberRoleEdit)))
 			})
 		})
 
@@ -1195,6 +1212,83 @@ var _ = Describe("Workspace Controller", func() {
 
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
 					groupSubject("oidc:dev-team")))
+			})
+
+			It("should keep the groups bound while the prefix has surrounding whitespace", func() {
+				fullyReconcile()
+
+				applyOperatorConfig(map[string]string{ws.GroupPrefixKey: "corp-sso:\n"})
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{Name: resourceName})
+				Expect(err).To(HaveOccurred())
+
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
+					userSubject(adminUser), groupSubject("corp-sso:ops-leads")))
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
+					groupSubject("corp-sso:dev-team")))
+
+				fetchResource(workspace, resourceName, "")
+				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
+				Expect(readyCond).NotTo(BeNil())
+				Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+				Expect(readyCond.Message).To(ContainSubstring("key GroupPrefix of ConfigMap"))
+			})
+		})
+
+		Context("when the status changes on the way", func() {
+			// The first status patch of a new workspace records the RoleBindings.
+			beforeFirstStatusPatch := func(do func() error) {
+				first := true
+				interceptReconcilerClient(interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						if first {
+							first = false
+							if err := do(); err != nil {
+								return err
+							}
+						}
+						return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+					},
+				})
+			}
+
+			It("should retry when the RoleBinding references cannot be written", func() {
+				beforeFirstStatusPatch(func() error { return goerrors.New("the API server refused the status") })
+
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{Name: resourceName})
+				Expect(err).To(MatchError(ContainSubstring("the API server refused the status")))
+			})
+
+			It("should finish with the spec the RoleBindings came from when a newer one arrives", func() {
+				fetchResource(workspace, resourceName, "")
+				reconciledGeneration := workspace.Generation
+				beforeFirstStatusPatch(func() error {
+					workspace.Spec.Groups = nil
+					return k8sClient.Update(ctx, workspace)
+				})
+
+				executeReconcile()
+
+				Expect(harborFake.desiredMembers).To(ContainElement(HaveField("Name", editGroup)))
+				fetchResource(workspace, resourceName, "")
+				Expect(workspace.Generation).To(BeNumerically(">", reconciledGeneration))
+				Expect(workspace.Status.ObservedGeneration).To(Equal(reconciledGeneration))
+			})
+
+			It("should list no RoleBinding that could not be created", func() {
+				interceptReconcilerClient(interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if isObject[*rbacv1.RoleBinding](obj) {
+							return goerrors.New("the API server refused the write")
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+				})
+
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{Name: resourceName})
+				Expect(err).To(MatchError(ContainSubstring("the API server refused the write")))
+
+				fetchResource(workspace, resourceName, "")
+				Expect(workspace.Status.RoleBindingRefs).To(BeEmpty())
 			})
 		})
 	})
