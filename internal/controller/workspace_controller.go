@@ -165,6 +165,9 @@ func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv
 	if err := workspace.ReconcileRoleBindings(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
 		return harbor.MemberSync{}, err
 	}
+	if err := r.updateRoleBindingRefs(ctx, w); err != nil {
+		return harbor.MemberSync{}, err
+	}
 	// Read per reconcile rather than at startup, so rotating the credentials
 	// takes effect without a restart.
 	creds, err := workspace.OperatorHarborCredentials(ctx, r.Client)
@@ -439,6 +442,32 @@ func (r *WorkspaceReconciler) allWorkspaceRequests(ctx context.Context) []reconc
 	return requests
 }
 
+// updateRoleBindingRefs records the RoleBindings as soon as they are synced, so
+// the references stay right when a later step fails.
+func (r *WorkspaceReconciler) updateRoleBindingRefs(ctx context.Context, w *tenantv1alpha1.Workspace) error {
+	roles := workspace.HeldRoles(w)
+	refs := make([]tenantv1alpha1.ResourceReference, 0, len(roles))
+	for _, role := range roles {
+		refs = append(refs, tenantv1alpha1.ResourceReference{
+			Name:      workspace.WorkspaceRoleBindingName(role),
+			Namespace: w.Spec.Namespace,
+		})
+	}
+	if slices.Equal(w.Status.RoleBindingRefs, refs) {
+		return nil
+	}
+
+	// The API server's answer carries the latest spec. It goes into a copy, so
+	// the rest of the reconcile keeps to the spec the RoleBindings came from.
+	patched := w.DeepCopy()
+	patched.Status.RoleBindingRefs = refs
+	if err := r.Status().Patch(ctx, patched, client.MergeFrom(w)); err != nil {
+		return fmt.Errorf("patching Workspace status: %w", err)
+	}
+	w.Status.RoleBindingRefs = refs
+	return nil
+}
+
 // updateStatus computes the status from the observed state and patches it.
 func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha1.Workspace, harborMembers harbor.MemberSync) error {
 	newStatus := w.Status.DeepCopy()
@@ -446,14 +475,6 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 
 	newStatus.NamespaceRef = &tenantv1alpha1.ResourceReference{
 		Name: w.Spec.Namespace,
-	}
-
-	newStatus.RoleBindingRefs = nil
-	for _, role := range workspace.HeldRoles(w) {
-		newStatus.RoleBindingRefs = append(newStatus.RoleBindingRefs, tenantv1alpha1.ResourceReference{
-			Name:      workspace.WorkspaceRoleBindingName(role),
-			Namespace: w.Spec.Namespace,
-		})
 	}
 
 	if w.Spec.ResourceQuota != nil {

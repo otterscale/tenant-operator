@@ -1089,6 +1089,30 @@ var _ = Describe("Workspace Controller", func() {
 				expectReadyFalse("unexpected status 503")
 			})
 
+			It("should keep the RoleBinding references in the status in step with the cluster", func() {
+				fullyReconcile()
+				harborFake.membersErr = goerrors.New("listing project members: unexpected status 503")
+
+				By("Dropping every group")
+				fetchResource(workspace, resourceName, "")
+				groups := workspace.Spec.Groups
+				workspace.Spec.Groups = nil
+				Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
+				Expect(reconcileError()).To(HaveOccurred())
+
+				fetchResource(workspace, resourceName, "")
+				Expect(workspace.Status.RoleBindingRefs).To(Equal(roleBindingRefs(tenantv1alpha1.MemberRoleAdmin)))
+
+				By("Adding the groups again")
+				workspace.Spec.Groups = groups
+				Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
+				Expect(reconcileError()).To(HaveOccurred())
+
+				fetchResource(workspace, resourceName, "")
+				Expect(workspace.Status.RoleBindingRefs).To(Equal(roleBindingRefs(
+					tenantv1alpha1.MemberRoleAdmin, tenantv1alpha1.MemberRoleEdit, tenantv1alpha1.MemberRoleView)))
+			})
+
 			It("should revoke a removed group in the cluster while the Harbor credentials Secret is missing", func() {
 				fullyReconcile()
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
