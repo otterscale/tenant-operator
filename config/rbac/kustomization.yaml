@@ -29,6 +29,7 @@ resources:
 # ServiceAccount. TokenReview is cluster-scoped, so no RoleBinding can carry it.
 - workspace_token_reviewer.yaml
 # Self-service: allows all authenticated users to manage workspaces.
-# The validating webhook enforces that only workspace admin members can
-# modify or delete a workspace, and respects the per-user quota for creation.
+# The validating webhook lets only workspace admins, listed as a member or
+# through a group, and users with cluster-wide access modify or delete a
+# workspace, and requires any other creator to list themselves as an admin member.
 - workspace_binding.yaml

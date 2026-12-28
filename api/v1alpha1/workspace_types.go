@@ -75,18 +75,12 @@ type WorkspaceMember struct {
 
 // WorkspaceGroup grants a role to everyone who belongs to a group.
 type WorkspaceGroup struct {
-	// The field is called Subject, as WorkspaceMember's is, because both become
-	// the name of a RoleBinding subject: of kind User there, of kind Group here.
-	// The operator binds the group as the Kubernetes group GroupPrefix + Subject,
-	// GroupPrefix being a tenant-operator-config key (see GroupPrefixKey in
-	// internal/workspace), and adds Subject itself as a group member of the
-	// workspace's Harbor project. MaxLength is Keycloak's limit on a client role
-	// name, which is what OtterScale uses as the subject. The trim rule is there
-	// because a subject with surrounding whitespace never equals the group in a
-	// token, so it would grant nothing without an error; it is a CEL rule rather
-	// than a Pattern because clients may evaluate Patterns with a regex dialect
-	// lacking Unicode whitespace classes, and its cost is what makes Groups need a
-	// MaxItems.
+	// MaxLength is Keycloak's limit on a client role name, which is what
+	// OtterScale uses as the subject. The trim rule is there because a subject
+	// with surrounding whitespace never equals the group in a token, so it would
+	// grant nothing without an error; it is a CEL rule rather than a Pattern
+	// because clients may evaluate Patterns with a regex dialect lacking Unicode
+	// whitespace classes, and its cost is what makes Groups need a MaxItems.
 
 	// Subject is the group's name as the identity provider issues it, without a
 	// prefix: in OtterScale, a client role of the dashboard's Keycloak client.

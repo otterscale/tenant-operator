@@ -20,8 +20,6 @@ spec:
     - role: edit
       subject: bob@example.com
       name: Bob
-      # Harbor project member identity, set only when it differs from subject.
-      username: bob
     - role: view
       subject: system:serviceaccount:ci:reporter
       serviceAccount: true

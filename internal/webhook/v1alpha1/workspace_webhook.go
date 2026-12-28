@@ -161,9 +161,9 @@ func defaultMemberLabels(ws *tenantv1alpha1.Workspace) {
 
 // WorkspaceCustomValidator enforces workspace-level authorization on mutating
 // operations: create requires the caller to list themselves as an admin member,
-// update and delete require an admin member, a member of an admin group, or a
-// cluster-privileged identity. On create and update it also refuses a group
-// subject that already carries the operator's group prefix.
+// update and delete require an admin member or a member of an admin group, and a
+// cluster-privileged identity may do all three. On create and update it also
+// refuses a group subject that already carries the operator's group prefix.
 type WorkspaceCustomValidator struct {
 	// Reader looks up existing Workspaces and Namespaces to check that the
 	// target namespace can still be claimed. Must be uncached — see

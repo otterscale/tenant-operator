@@ -87,8 +87,7 @@ const (
 	MemberGroup MemberKind = "g"
 )
 
-// oidcGroupType is Harbor's group_type for a group named by the OIDC groups
-// claim.
+// oidcGroupType is Harbor's group_type for a group it reads from an OIDC token.
 const oidcGroupType = 3
 
 // ProjectMember represents a desired Harbor project member. Harbor tells

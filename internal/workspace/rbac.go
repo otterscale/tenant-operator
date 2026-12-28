@@ -36,8 +36,8 @@ const (
 	GroupPrefixKey = "GroupPrefix"
 
 	// DefaultGroupPrefix applies when GroupPrefixKey is unset or empty. It is
-	// the prefix the OtterScale server prepends to the groups and client roles it
-	// forwards from the user's token.
+	// the prefix the OtterScale server puts in front of the client roles it takes
+	// from the user's token.
 	DefaultGroupPrefix = "oidc:"
 )
 

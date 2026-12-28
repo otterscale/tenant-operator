@@ -96,8 +96,8 @@ func (r *WorkspaceReconciler) harborClient(creds *workspace.HarborCredentials) h
 
 const reasonHarborMembersFailed = "HarborMembersFailed"
 
-// missingHarborMembersRequeue bounds how long a member waits to be added after
-// Harbor provisions their user on first OIDC login.
+// missingHarborMembersRequeue is how long a reconcile without failed members
+// waits before it looks again for users Harbor provisions on first OIDC login.
 const missingHarborMembersRequeue = 5 * time.Minute
 
 // Reconcile runs the level-triggered flow: Fetch -> Domain Sync -> Status Update.
@@ -146,8 +146,8 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, statusErr
 	}
 
-	// There is no watch on Harbor users, so a timed requeue is the only way
-	// pending members get picked up without a spec change.
+	// There is no watch on Harbor users, so without a spec change pending members
+	// are picked up by a timed requeue, or by the retry above when others failed.
 	if len(harborMembers.MissingUsers) > 0 {
 		return ctrl.Result{RequeueAfter: missingHarborMembersRequeue}, nil
 	}

@@ -71,8 +71,9 @@ func AuthorizeCreation(ctx context.Context, c client.Client, userInfo authentica
 //   - A user in a group whose role is "admin" in the old spec (see isWorkspaceGroupAdmin)
 //   - A user the cluster authorizer grants cluster-wide access (see hasClusterWideAccess)
 //
-// The operator itself needs no exemption: it only patches the workspaces/status
-// subresource, which this webhook does not intercept.
+// The operator itself gets no exemption: its patches of the workspaces/status
+// subresource do not reach this webhook, but its update that backfills the
+// namespace label does and is checked like any other caller's.
 func AuthorizeModification(ctx context.Context, c client.Client, userInfo authenticationv1.UserInfo, workspace *tenantv1alpha1.Workspace) error {
 	if inPrivilegedGroup(userInfo) {
 		return nil
