@@ -61,8 +61,9 @@ type Client interface {
 	// loop: users Harbor does not have yet (404 on add) come back in
 	// MissingUsers, and members whose add, re-role or removal failed in Failed,
 	// both for a later retry. The first request without an answer does end it:
-	// the members still to be changed come back in Failed with that error. An
-	// error means the membership could not be read, so nothing was synced.
+	// the members still to be changed come back in Failed with that error.
+	// Removals are sent first, then role changes, then additions. An error means
+	// the membership could not be read, so nothing was synced.
 	ReconcileProjectMembers(ctx context.Context, projectName string, desired []ProjectMember) (MemberSync, error)
 
 	// EnsureRobot ensures the project's robot account exists.
@@ -187,70 +188,81 @@ func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName st
 		return MemberSync{}, err
 	}
 
-	// Members are removed from this lookup as they are found in desired; whatever
-	// is left over is no longer wanted and gets deleted.
 	existingByKey := make(map[memberKey]existingMember, len(existing))
 	for _, m := range existing {
 		existingByKey[memberKey{m.Kind, m.Name}] = m
 	}
 
-	var result MemberSync
-	fail := func(operation MemberOperation, member ProjectMember, err error) {
-		result.Failed = append(result.Failed, MemberFailure{Operation: operation, Member: member, Err: err})
+	// Members leave the lookup as they are found in desired; whatever is left
+	// over is no longer wanted.
+	var toAdd []ProjectMember
+	var toReRole []existingMember
+	for _, d := range desired {
+		key := memberKey{d.Kind, d.Name}
+		cur, ok := existingByKey[key]
+		delete(existingByKey, key)
+		switch {
+		case !ok:
+			toAdd = append(toAdd, d)
+		case cur.RoleID != d.RoleID:
+			cur.RoleID = d.RoleID
+			toReRole = append(toReRole, cur)
+		}
 	}
+	toRemove := slices.SortedFunc(maps.Values(existingByKey), func(a, b existingMember) int {
+		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Name, b.Name))
+	})
 
+	var result MemberSync
 	// While Harbor hangs, every request waits for its own timeout, so none is
 	// sent after the first one without an answer.
 	var unanswered error
-	send := func(request func() error) error {
-		if unanswered != nil {
-			return fmt.Errorf("not sent, an earlier request got no answer: %w", unanswered)
+	send := func(operation MemberOperation, action string, member ProjectMember, request func() error) {
+		action = fmt.Sprintf("%s %s", action, member)
+		err := unanswered
+		if err == nil {
+			err = request()
+			// http.Client returns a *url.Error when it gets no usable response: none
+			// at all, or redirects it gives up on.
+			if _, ok := errors.AsType[*url.Error](err); ok {
+				unanswered = fmt.Errorf("not sent, %s got no answer: %w", action, err)
+			}
 		}
-		err := request()
-		// http.Client returns a *url.Error only when it has no response to return.
-		if _, ok := errors.AsType[*url.Error](err); ok {
-			unanswered = err
+		if err != nil {
+			result.Failed = append(result.Failed, MemberFailure{
+				Operation: operation, Member: member, Err: fmt.Errorf("%s: %w", action, err),
+			})
 		}
-		return err
 	}
 
-	for _, d := range desired {
-		key := memberKey{d.Kind, d.Name}
-		if cur, ok := existingByKey[key]; ok {
-			delete(existingByKey, key)
-			if cur.RoleID != d.RoleID {
-				if err := send(func() error {
-					return c.updateProjectMember(ctx, basePath, cur.ID, d.RoleID)
-				}); err != nil {
-					fail(OperationReRole, d, fmt.Errorf("updating %s: %w", d, err))
-				}
-			}
-			continue
-		}
-		if err := send(func() error {
-			return c.addProjectMember(ctx, basePath, d)
-		}); err != nil {
+	// Removals go first, so that an addition that never gets an answer cannot
+	// keep a removed member's access alive.
+	for _, m := range toRemove {
+		send(OperationRemove, "removing", m.projectMember(), func() error {
+			return c.deleteProjectMember(ctx, basePath, m.ID)
+		})
+	}
+	for _, m := range toReRole {
+		send(OperationReRole, "updating", m.projectMember(), func() error {
+			return c.updateProjectMember(ctx, basePath, m.ID, m.RoleID)
+		})
+	}
+	for _, m := range toAdd {
+		send(OperationAdd, "adding", m, func() error {
+			err := c.addProjectMember(ctx, basePath, m)
 			if errors.Is(err, ErrUserNotFound) {
-				result.MissingUsers = append(result.MissingUsers, d.Name)
-				continue
+				result.MissingUsers = append(result.MissingUsers, m.Name)
+				return nil
 			}
-			fail(OperationAdd, d, fmt.Errorf("adding %s: %w", d, err))
-		}
-	}
-
-	unwanted := slices.SortedFunc(maps.Values(existingByKey), func(a, b existingMember) int {
-		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Name, b.Name))
-	})
-	for _, cur := range unwanted {
-		member := ProjectMember{Kind: cur.Kind, Name: cur.Name, RoleID: cur.RoleID}
-		if err := send(func() error {
-			return c.deleteProjectMember(ctx, basePath, cur.ID)
-		}); err != nil {
-			fail(OperationRemove, member, fmt.Errorf("removing %s: %w", member, err))
-		}
+			return err
+		})
 	}
 
 	return result, nil
+}
+
+func (m existingMember) projectMember() ProjectMember {
+	return ProjectMember{Kind: m.Kind, Name: m.Name, RoleID: m.RoleID}
 }
 
 type memberKey struct {

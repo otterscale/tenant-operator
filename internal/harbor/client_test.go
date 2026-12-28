@@ -694,9 +694,9 @@ func TestReconcileProjectMembers_FailureNamesItsOperation(t *testing.T) {
 	}
 
 	assertFailures(t, result,
-		failedMember{OperationAdd, ProjectMember{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper}},
-		failedMember{OperationReRole, ProjectMember{Kind: MemberGroup, Name: "ops", RoleID: RoleDeveloper}},
 		failedMember{OperationRemove, ProjectMember{Kind: MemberUser, Name: "left-the-team", RoleID: RoleDeveloper}},
+		failedMember{OperationReRole, ProjectMember{Kind: MemberGroup, Name: "ops", RoleID: RoleDeveloper}},
+		failedMember{OperationAdd, ProjectMember{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper}},
 	)
 }
 
@@ -824,16 +824,71 @@ func TestReconcileProjectMembers_StopsAtTheFirstRequestWithoutAnAnswer(t *testin
 				t.Errorf("sent %d write requests, want 1: each one more may wait for its own timeout", got)
 			}
 			assertFailures(t, result,
-				failedMember{OperationAdd, devTeam},
-				failedMember{OperationReRole, ops},
-				failedMember{OperationAdd, bob},
 				failedMember{OperationRemove, ProjectMember{Kind: MemberUser, Name: "left", RoleID: RoleGuest}},
+				failedMember{OperationReRole, ops},
+				failedMember{OperationAdd, devTeam},
+				failedMember{OperationAdd, bob},
 			)
 			unanswered := errors.Unwrap(result.Failed[0].Err)
-			for _, f := range result.Failed {
-				if !errors.Is(f.Err, unanswered) {
-					t.Errorf("error = %q, want the reason %q in it", f.Err, unanswered)
+			for _, f := range result.Failed[1:] {
+				want := fmt.Sprintf(`: not sent, removing user "left" got no answer: %s`, unanswered)
+				if !strings.HasSuffix(f.Err.Error(), want) {
+					t.Errorf("error = %q, want it to end in %q", f.Err, want)
 				}
+			}
+		})
+	}
+}
+
+func TestReconcileProjectMembers_RemovesBeforeItReRolesAndAdds(t *testing.T) {
+	left := ProjectMember{Kind: MemberUser, Name: "left", RoleID: RoleGuest}
+	ops := ProjectMember{Kind: MemberGroup, Name: "ops", RoleID: RoleDeveloper}
+	devTeam := ProjectMember{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper}
+	bob := ProjectMember{Kind: MemberUser, Name: "bob", RoleID: RoleDeveloper}
+
+	tests := map[string]struct {
+		unansweredMethod string
+		wantFailed       []failedMember
+		wantNotSent      string
+	}{
+		"an addition gets no answer": {
+			unansweredMethod: http.MethodPost,
+			wantFailed:       []failedMember{{OperationAdd, devTeam}, {OperationAdd, bob}},
+			wantNotSent:      `adding user "bob": not sent, adding group "dev-team" got no answer: `,
+		},
+		"a role change gets no answer": {
+			unansweredMethod: http.MethodPut,
+			wantFailed:       []failedMember{{OperationReRole, ops}, {OperationAdd, devTeam}, {OperationAdd, bob}},
+			wantNotSent:      `adding user "bob": not sent, updating group "ops" got no answer: `,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			fake := newFakeHarborMembers(t,
+				existingMember{ID: 1, Kind: left.Kind, Name: left.Name, RoleID: left.RoleID},
+				existingMember{ID: 2, Kind: ops.Kind, Name: ops.Name, RoleID: RoleGuest},
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == tt.unansweredMethod {
+					panic(http.ErrAbortHandler)
+				}
+				fake.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+
+			c := NewClient(srv.URL, "admin", "password")
+			result, err := c.ReconcileProjectMembers(context.Background(), "test-project",
+				[]ProjectMember{devTeam, ops, bob})
+			if err != nil {
+				t.Fatalf("the members already read should come back without an error, got: %v", err)
+			}
+
+			assertFailures(t, result, tt.wantFailed...)
+			if slices.ContainsFunc(fake.members, func(m existingMember) bool { return m.Name == left.Name }) {
+				t.Errorf("%s is still in the project, want the removal sent first", left)
+			}
+			if msg := result.Failed[len(result.Failed)-1].Err.Error(); !strings.HasPrefix(msg, tt.wantNotSent) {
+				t.Errorf("error = %q, want it to start with %q", msg, tt.wantNotSent)
 			}
 		})
 	}
