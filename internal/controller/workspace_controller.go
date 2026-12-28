@@ -430,6 +430,7 @@ func operatorSecretChangedPredicate() predicate.Funcs {
 func (r *WorkspaceReconciler) allWorkspaceRequests(ctx context.Context) []reconcile.Request {
 	var wsList tenantv1alpha1.WorkspaceList
 	if err := r.List(ctx, &wsList); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to list Workspaces to reconcile after an operator-wide change")
 		return nil
 	}
 
