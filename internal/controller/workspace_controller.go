@@ -133,17 +133,17 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	harborMembers, err := r.reconcileResources(ctx, &w)
 	if err != nil {
-		return r.handleReconcileError(ctx, &w, err)
+		return r.handleReconcileError(ctx, &w, harborMembers, err)
 	}
 
-	if err := r.updateStatus(ctx, &w, harborMembers); err != nil {
-		return ctrl.Result{}, err
-	}
-
+	statusErr := r.updateStatus(ctx, &w, harborMembers)
 	if len(harborMembers.Failed) > 0 {
 		err := harborMembersError(harborMembers.Failed)
 		r.eventf(&w, corev1.EventTypeWarning, reasonHarborMembersFailed, err.Error())
-		return ctrl.Result{}, err
+		return ctrl.Result{}, errors.Join(statusErr, err)
+	}
+	if statusErr != nil {
+		return ctrl.Result{}, statusErr
 	}
 
 	// There is no watch on Harbor users, so a timed requeue is the only way
@@ -155,7 +155,9 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	return ctrl.Result{}, nil
 }
 
-// reconcileResources orchestrates the domain-level resource sync in order.
+// reconcileResources orchestrates the domain-level resource sync in order. When
+// a step after the Harbor member sync fails, its error comes back together with
+// the MemberSync.
 func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv1alpha1.Workspace) (harbor.MemberSync, error) {
 	if err := workspace.ReconcileNamespace(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
 		return harbor.MemberSync{}, err
@@ -172,26 +174,26 @@ func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv
 	harborMembers, err := workspace.ReconcileHarbor(
 		ctx, r.Client, r.Scheme, w, r.Version, r.harborClient(creds), creds.URL)
 	if err != nil {
-		return harbor.MemberSync{}, err
+		return harborMembers, err
 	}
 	if err := workspace.ReconcileHelmRepository(ctx, r.Client, r.Scheme, w, r.Version, creds.URL); err != nil {
-		return harbor.MemberSync{}, err
+		return harborMembers, err
 	}
 
 	if err := workspace.ReconcileServiceAccount(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return harbor.MemberSync{}, err
+		return harborMembers, err
 	}
 	if err := workspace.ReconcileTokenReviewer(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return harbor.MemberSync{}, err
+		return harborMembers, err
 	}
 	if err := workspace.ReconcileResourceQuota(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return harbor.MemberSync{}, err
+		return harborMembers, err
 	}
 	if err := workspace.ReconcileLimitRange(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return harbor.MemberSync{}, err
+		return harborMembers, err
 	}
 	if err := workspace.ReconcileNetworkIsolation(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return harbor.MemberSync{}, err
+		return harborMembers, err
 	}
 	return harborMembers, nil
 }
@@ -199,7 +201,9 @@ func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv
 // handleReconcileError categorizes errors and updates status accordingly.
 // Permanent errors (e.g. namespace conflict) do not requeue, unless the status
 // patch itself fails. Transient errors go back to controller-runtime for backoff.
-func (r *WorkspaceReconciler) handleReconcileError(ctx context.Context, w *tenantv1alpha1.Workspace, err error) (ctrl.Result, error) {
+func (r *WorkspaceReconciler) handleReconcileError(
+	ctx context.Context, w *tenantv1alpha1.Workspace, harborMembers harbor.MemberSync, err error,
+) (ctrl.Result, error) {
 	if _, ok := errors.AsType[*workspace.NamespaceConflictError](err); ok {
 		patchErr := r.setReadyConditionFalse(ctx, w, "NamespaceConflict", err.Error())
 		r.eventf(w, corev1.EventTypeWarning, "NamespaceConflict", err.Error())
@@ -222,8 +226,12 @@ func (r *WorkspaceReconciler) handleReconcileError(ctx context.Context, w *tenan
 	// Transient: surface it on the status, then hand the original error back for
 	// backoff. A failed status patch is dropped deliberately — a retry is already
 	// coming, and reporting the patch error would lose the real failure.
-	_ = r.setReadyConditionFalse(ctx, w, "ReconcileError", err.Error())
-	r.eventf(w, corev1.EventTypeWarning, "ReconcileError", err.Error())
+	message := err.Error()
+	if members := harborMembersMessage(harborMembers); members != "" {
+		message += ". " + members
+	}
+	_ = r.setReadyConditionFalse(ctx, w, "ReconcileError", message)
+	r.eventf(w, corev1.EventTypeWarning, "ReconcileError", message)
 	return ctrl.Result{}, err
 }
 

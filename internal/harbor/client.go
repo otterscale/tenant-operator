@@ -609,5 +609,5 @@ func (c *httpClient) doJSON(ctx context.Context, method, path string, body any) 
 // unexpectedStatus returns an error with the response status and body snippet.
 func (c *httpClient) unexpectedStatus(operation string, resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return fmt.Errorf("%s: unexpected status %d: %s", operation, resp.StatusCode, string(body))
+	return fmt.Errorf("%s: unexpected status %d: %s", operation, resp.StatusCode, bytes.TrimSpace(body))
 }

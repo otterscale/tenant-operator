@@ -41,14 +41,23 @@ import (
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	tenantv1alpha1 "github.com/otterscale/tenant-operator/api/v1alpha1"
 	"github.com/otterscale/tenant-operator/internal/harbor"
 	"github.com/otterscale/tenant-operator/internal/labels"
 	ws "github.com/otterscale/tenant-operator/internal/workspace"
 )
+
+func isObject[T client.Object](obj client.Object) bool {
+	_, ok := obj.(T)
+	return ok
+}
 
 var _ = Describe("Workspace Controller", func() {
 	const (
@@ -122,6 +131,12 @@ var _ = Describe("Workspace Controller", func() {
 		DeferCleanup(func() {
 			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, globalConfig))).To(Succeed())
 		})
+	}
+
+	interceptReconcilerClient := func(funcs interceptor.Funcs) {
+		c, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+		Expect(err).NotTo(HaveOccurred())
+		reconciler.Client = interceptor.NewClient(c, funcs)
 	}
 
 	// --- Lifecycle ---
@@ -429,7 +444,13 @@ var _ = Describe("Workspace Controller", func() {
 				ws.ResourceQuotaName,
 				goerrors.New("the object has been modified"))
 
-			result, err := reconciler.handleReconcileError(ctx, workspace, conflict)
+			result, err := reconciler.handleReconcileError(ctx, workspace, harbor.MemberSync{
+				Failed: []harbor.MemberFailure{{
+					Operation: harbor.OperationRemove,
+					Member:    harbor.ProjectMember{Kind: harbor.MemberUser, Name: "left-the-team"},
+					Err:       goerrors.New(`removing user "left-the-team": unexpected status 500`),
+				}},
+			}, conflict)
 			Expect(err).To(MatchError(conflict), "the conflict is handed back for the rate-limited retry")
 			Expect(result.IsZero()).To(BeTrue())
 			Expect(recorder.Events).To(BeEmpty(), "a routine conflict must not raise a Warning")
@@ -445,7 +466,7 @@ var _ = Describe("Workspace Controller", func() {
 			fullyReconcile()
 
 			recorder := freshRecorder()
-			_, err := reconciler.handleReconcileError(ctx, workspace,
+			_, err := reconciler.handleReconcileError(ctx, workspace, harbor.MemberSync{},
 				goerrors.New(`ensuring Harbor project: unexpected status 400: {"message":"bad path /a%2Fb"}`))
 			Expect(err).To(HaveOccurred())
 
@@ -904,6 +925,132 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(utf8.ValidString(note)).To(BeTrue(), "the cut must not split a character")
 				Expect(note).To(ContainSubstring(`removing group "ex-team": unexpected status 403`))
 				Expect(note).To(ContainSubstring(`adding group "ops-leads": unexpected status 500`))
+			})
+
+			Context("and a later step fails too", func() {
+				const stillHasAccess = `Failed to remove these Harbor project members, they still have access, retrying: group "ex-team"`
+
+				BeforeEach(func() {
+					harborFake.failedMembers = []harbor.MemberFailure{{
+						Operation: harbor.OperationRemove,
+						Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: "ex-team", RoleID: harbor.RoleDeveloper},
+						Err:       goerrors.New(`removing group "ex-team": removing project member: unexpected status 500`),
+					}}
+				})
+
+				expectBothReported := func(laterError string) {
+					recorder := events.NewFakeRecorder(10)
+					reconciler.Recorder = recorder
+
+					reconcileExpectingFailure()
+
+					fetchResource(workspace, resourceName, "")
+					readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
+					Expect(readyCond).NotTo(BeNil())
+					Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+					Expect(readyCond.Reason).To(Equal("ReconcileError"))
+					Expect(readyCond.Message).To(And(ContainSubstring(laterError), ContainSubstring(stillHasAccess)))
+					Expect(recorder.Events).To(Receive(And(
+						HavePrefix("Warning ReconcileError "),
+						ContainSubstring(laterError),
+						ContainSubstring(stillHasAccess),
+					)))
+				}
+
+				It("should report both when the robot account cannot be ensured", func() {
+					harborFake.robotErr = goerrors.New("connection refused")
+
+					expectBothReported("ensuring Harbor robot account: connection refused")
+				})
+
+				It("should report both when the robot's secret cannot be refreshed", func() {
+					harborFake.robotExists = true
+					harborFake.refreshErr = goerrors.New("connection refused")
+
+					expectBothReported("refreshing Harbor robot secret: connection refused")
+				})
+
+				It("should report both when the image pull Secret cannot be read", func() {
+					harborFake.robotExists = true
+					interceptReconcilerClient(interceptor.Funcs{
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							if key.Name == ws.ImagePullSecretName {
+								return goerrors.New("the API server is away")
+							}
+							return c.Get(ctx, key, obj, opts...)
+						},
+					})
+
+					expectBothReported("checking image pull Secret: the API server is away")
+				})
+
+				DescribeTable("should report both when an object cannot be written",
+					func(isFailing func(client.Object) bool) {
+						refused := goerrors.New("the API server refused the write")
+						interceptReconcilerClient(interceptor.Funcs{
+							Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+								if isFailing(obj) {
+									return refused
+								}
+								return c.Create(ctx, obj, opts...)
+							},
+							Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+								if isFailing(obj) {
+									return refused
+								}
+								return c.Delete(ctx, obj, opts...)
+							},
+						})
+
+						expectBothReported(refused.Error())
+					},
+					Entry("image pull Secret", isObject[*corev1.Secret]),
+					Entry("default ServiceAccount", func(obj client.Object) bool {
+						return isObject[*corev1.ServiceAccount](obj) && obj.GetName() == "default"
+					}),
+					Entry("HelmRepository", isObject[*sourcev1.HelmRepository]),
+					Entry("deployer ServiceAccount", func(obj client.Object) bool {
+						return isObject[*corev1.ServiceAccount](obj) && obj.GetName() == ws.ServiceAccountName
+					}),
+					Entry("token reviewer ClusterRoleBinding", isObject[*rbacv1.ClusterRoleBinding]),
+					Entry("ResourceQuota", isObject[*corev1.ResourceQuota]),
+					Entry("LimitRange", isObject[*corev1.LimitRange]),
+					Entry("NetworkPolicy", isObject[*networkingv1.NetworkPolicy]),
+				)
+
+				It("should still raise the Warning when the status cannot be written", func() {
+					failed := harborFake.failedMembers
+					harborFake.failedMembers = nil
+					fullyReconcile()
+
+					harborFake.failedMembers = failed
+					recorder := events.NewFakeRecorder(10)
+					reconciler.Recorder = recorder
+					interceptReconcilerClient(interceptor.Funcs{
+						SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+							return goerrors.New("the API server refused the status")
+						},
+					})
+
+					_, err := reconciler.Reconcile(ctx, reconcile.Request{Name: resourceName})
+					Expect(err).To(MatchError(And(
+						ContainSubstring("the API server refused the status"),
+						ContainSubstring(`removing group "ex-team"`),
+					)))
+					Expect(recorder.Events).To(Receive(And(
+						HavePrefix("Warning HarborMembersFailed "), ContainSubstring(`removing group "ex-team"`))))
+				})
+
+				It("should log the failed member", func() {
+					harborFake.robotErr = goerrors.New("connection refused")
+					var logs strings.Builder
+					ctx = log.IntoContext(ctx, zap.New(zap.WriteTo(&logs)))
+
+					reconcileExpectingFailure()
+
+					Expect(logs.String()).To(ContainSubstring(
+						`removing group \"ex-team\": removing project member: unexpected status 500`))
+				})
 			})
 		})
 

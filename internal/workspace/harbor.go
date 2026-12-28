@@ -113,7 +113,8 @@ func IsOperatorSecret(obj client.Object) bool {
 }
 
 // ReconcileHarbor ensures the Harbor project, robot account, docker-registry
-// Secret and default ServiceAccount imagePullSecrets are configured.
+// Secret and default ServiceAccount imagePullSecrets are configured. When a step
+// after the member sync fails, its error comes back together with the MemberSync.
 func ReconcileHarbor(
 	ctx context.Context,
 	c client.Client,
@@ -169,7 +170,7 @@ func ReconcileHarbor(
 
 	creds, err := harborClient.EnsureRobot(ctx, projectName, robotName)
 	if err != nil {
-		return harbor.MemberSync{}, fmt.Errorf("ensuring Harbor robot account: %w", err)
+		return memberSync, fmt.Errorf("ensuring Harbor robot account: %w", err)
 	}
 
 	// A robot that was already there yields no credentials — Harbor reveals a
@@ -183,14 +184,14 @@ func ReconcileHarbor(
 	if creds == nil {
 		missing, err := imagePullSecretMissing(ctx, c, w.Spec.Namespace)
 		if err != nil {
-			return harbor.MemberSync{}, err
+			return memberSync, err
 		}
 		if missing {
 			logger.Info("Image pull Secret is missing; refreshing the Harbor robot secret to rebuild it",
 				"robot", robotName)
 			creds, err = harborClient.RefreshRobotSecret(ctx, projectName, robotName)
 			if err != nil {
-				return harbor.MemberSync{}, fmt.Errorf("refreshing Harbor robot secret: %w", err)
+				return memberSync, fmt.Errorf("refreshing Harbor robot secret: %w", err)
 			}
 		}
 	}
@@ -200,12 +201,12 @@ func ReconcileHarbor(
 	// the loop converges instead of getting stuck.
 	if creds != nil {
 		if err := reconcileImagePullSecret(ctx, c, scheme, w, version, harborURL, creds); err != nil {
-			return harbor.MemberSync{}, err
+			return memberSync, err
 		}
 	}
 
 	if err := ensureImagePullSecret(ctx, c, w.Spec.Namespace); err != nil {
-		return harbor.MemberSync{}, err
+		return memberSync, err
 	}
 
 	return memberSync, nil
