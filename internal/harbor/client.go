@@ -360,7 +360,8 @@ func (c *httpClient) updateProjectMember(ctx context.Context, basePath string, m
 	return nil
 }
 
-// deleteProjectMember removes a member from the Harbor project.
+// deleteProjectMember removes a member from the Harbor project. A member that
+// is already gone is not an error.
 func (c *httpClient) deleteProjectMember(ctx context.Context, basePath string, memberID int) error {
 	path := fmt.Sprintf("%s/%d", basePath, memberID)
 	resp, err := c.do(ctx, http.MethodDelete, path, nil)
@@ -369,7 +370,7 @@ func (c *httpClient) deleteProjectMember(ctx context.Context, basePath string, m
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
 		return c.unexpectedStatus("removing project member", resp)
 	}
 	return nil

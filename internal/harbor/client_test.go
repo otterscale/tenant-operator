@@ -760,6 +760,25 @@ func TestReconcileProjectMembers_FailedUserAddIsNotAMissingUser(t *testing.T) {
 	assertFailures(t, result, failedMember{OperationAdd, bob})
 }
 
+func TestReconcileProjectMembers_RemovingAMemberAlreadyGoneSucceeds(t *testing.T) {
+	fake := newFakeHarborMembers(t, existingMember{ID: 1, Kind: MemberUser, Name: "left", RoleID: RoleGuest})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fake.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "admin", "password")
+	result, err := c.ReconcileProjectMembers(context.Background(), "test-project", nil)
+	if err != nil {
+		t.Fatalf("ReconcileProjectMembers returned error: %v", err)
+	}
+	assertFailures(t, result)
+}
+
 func TestReconcileProjectMembers_StopsAtTheFirstRequestWithoutAnAnswer(t *testing.T) {
 	tests := map[string]func(r *http.Request, cancel context.CancelFunc){
 		"timeout":           func(r *http.Request, _ context.CancelFunc) { <-r.Context().Done() },
