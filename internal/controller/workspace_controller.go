@@ -141,11 +141,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	if len(harborMembers.Failed) > 0 {
-		errs := make([]error, 0, len(harborMembers.Failed))
-		for _, f := range harborMembers.Failed {
-			errs = append(errs, f.Err)
-		}
-		err := fmt.Errorf("syncing Harbor project members: %w", errors.Join(errs...))
+		err := harborMembersError(harborMembers.Failed)
 		r.eventf(&w, corev1.EventTypeWarning, reasonHarborMembersFailed, err.Error())
 		return ctrl.Result{}, err
 	}
@@ -503,22 +499,13 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 		Message:            "Workspace resources are successfully reconciled",
 		ObservedGeneration: w.Generation,
 	}
-	pending := ""
-	if len(harborMembers.MissingUsers) > 0 {
-		pending = "Waiting for Harbor users to be provisioned: " + firstFewNames(harborMembers.MissingUsers)
-	}
-	switch {
-	case len(harborMembers.Failed) > 0:
-		readyCondition.Status = metav1.ConditionFalse
-		readyCondition.Reason = reasonHarborMembersFailed
-		readyCondition.Message = failedHarborMembersMessage(harborMembers.Failed)
-		if pending != "" {
-			readyCondition.Message += ". " + pending
-		}
-	case pending != "":
+	if message := harborMembersMessage(harborMembers); message != "" {
 		readyCondition.Status = metav1.ConditionFalse
 		readyCondition.Reason = "HarborMembersPending"
-		readyCondition.Message = pending
+		if len(harborMembers.Failed) > 0 {
+			readyCondition.Reason = reasonHarborMembersFailed
+		}
+		readyCondition.Message = message
 	}
 	meta.SetStatusCondition(&newStatus.Conditions, readyCondition)
 
@@ -544,26 +531,48 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 	return nil
 }
 
-func failedHarborMembersMessage(failures []harbor.MemberFailure) string {
-	notSynced := make([]string, 0, len(failures))
-	notRemoved := make([]string, 0, len(failures))
-	for _, f := range failures {
-		if f.Operation == harbor.OperationRemove {
-			notRemoved = append(notRemoved, f.Member.String())
-		} else {
-			notSynced = append(notSynced, f.Member.String())
+// harborMemberFailures lists the kinds of failure in the order they are
+// reported. An event note is cut at maxEventNoteBytes, so failed removals come
+// first: those members still have access they should have lost.
+var harborMemberFailures = []struct {
+	operation harbor.MemberOperation
+	message   string
+}{
+	{harbor.OperationRemove, "Failed to remove these Harbor project members, they still have access, retrying: "},
+	{harbor.OperationReRole, "Failed to change the role of these Harbor project members, they still have the old role, retrying: "},
+	{harbor.OperationAdd, "Failed to add these Harbor project members, retrying: "},
+}
+
+func harborMembersError(failed []harbor.MemberFailure) error {
+	errs := make([]error, 0, len(failed))
+	for _, kind := range harborMemberFailures {
+		for _, f := range failed {
+			if f.Operation == kind.operation {
+				errs = append(errs, f.Err)
+			}
 		}
 	}
+	return fmt.Errorf("syncing Harbor project members: %w", errors.Join(errs...))
+}
 
+// harborMembersMessage names the members the sync left out of line, or returns
+// an empty string when there are none.
+func harborMembersMessage(harborMembers harbor.MemberSync) string {
 	var sentences []string
-	if len(notSynced) > 0 {
-		sentences = append(sentences,
-			"Failed to add or re-role these Harbor project members, retrying: "+firstFewNames(notSynced))
+	for _, kind := range harborMemberFailures {
+		names := make([]string, 0, len(harborMembers.Failed))
+		for _, f := range harborMembers.Failed {
+			if f.Operation == kind.operation {
+				names = append(names, f.Member.String())
+			}
+		}
+		if len(names) > 0 {
+			sentences = append(sentences, kind.message+firstFewNames(names))
+		}
 	}
-	if len(notRemoved) > 0 {
+	if len(harborMembers.MissingUsers) > 0 {
 		sentences = append(sentences,
-			"Failed to remove these Harbor project members, they still have access, retrying: "+
-				firstFewNames(notRemoved))
+			"Waiting for Harbor users to be provisioned: "+firstFewNames(harborMembers.MissingUsers))
 	}
 	return strings.Join(sentences, ". ")
 }

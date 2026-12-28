@@ -801,11 +801,16 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(note).To(ContainSubstring(`updating group "auditors": updating project member role: unexpected status 403`))
 			})
 
-			It("should say that a member whose removal failed still has access", func() {
+			It("should say what access each failed member has, and who is still awaited", func() {
+				harborFake.missingUsers = []string{adminUser}
 				harborFake.failedMembers = []harbor.MemberFailure{{
 					Operation: harbor.OperationAdd,
 					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
 					Err:       goerrors.New(`adding group "dev-team": adding project member: unexpected status 500`),
+				}, {
+					Operation: harbor.OperationReRole,
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
+					Err:       goerrors.New(`updating group "auditors": updating project member role: unexpected status 500`),
 				}, {
 					Operation: harbor.OperationRemove,
 					Member:    harbor.ProjectMember{Kind: harbor.MemberUser, Name: "left-the-team", RoleID: harbor.RoleDeveloper},
@@ -819,45 +824,75 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(readyCond).NotTo(BeNil())
 				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
 				Expect(readyCond.Message).To(Equal(
-					`Failed to add or re-role these Harbor project members, retrying: group "dev-team". ` +
-						`Failed to remove these Harbor project members, they still have access, retrying: user "left-the-team"`))
+					`Failed to remove these Harbor project members, they still have access, retrying: user "left-the-team". ` +
+						`Failed to change the role of these Harbor project members, they still have the old role, retrying: group "auditors". ` +
+						`Failed to add these Harbor project members, retrying: group "dev-team". ` +
+						`Waiting for Harbor users to be provisioned: admin-user`))
 			})
 
-			It("should name only the first few of many failed members", func() {
-				groupName := func(i int) string {
-					return fmt.Sprintf("group-%03d-%s", i, strings.Repeat("x", 245))
+			manyNames := func() []string {
+				names := make([]string, 0, 256)
+				for i := range cap(names) {
+					names = append(names, fmt.Sprintf("member-%03d-%s", i, strings.Repeat("x", 244)))
 				}
-				for i := range 256 {
-					name := groupName(i)
-					harborFake.failedMembers = append(harborFake.failedMembers, harbor.MemberFailure{
-						Operation: harbor.OperationAdd,
-						Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: name, RoleID: harbor.RoleGuest},
-						Err:       fmt.Errorf("adding group %q: unexpected status 500", name),
-					})
-				}
-
-				reconcileExpectingFailure()
-
+				return names
+			}
+			expectFirstTenNamed := func(reason, messagePrefix string) {
 				fetchResource(workspace, resourceName, "")
 				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
 				Expect(readyCond).NotTo(BeNil(), "the status patch must go through")
-				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
-				Expect(readyCond.Message).To(HavePrefix(
-					`Failed to add or re-role these Harbor project members, retrying: 256 in all, the first 10: group "group-000-`))
-				Expect(readyCond.Message).To(ContainSubstring(groupName(9)))
-				Expect(readyCond.Message).NotTo(ContainSubstring(groupName(10)))
+				Expect(readyCond.Reason).To(Equal(reason))
+				Expect(readyCond.Message).To(HavePrefix(messagePrefix + "256 in all, the first 10: "))
+				Expect(readyCond.Message).To(ContainSubstring("member-009-"))
+				Expect(readyCond.Message).NotTo(ContainSubstring("member-010-"))
+			}
+
+			DescribeTable("should name only the first few of many failed members",
+				func(operation harbor.MemberOperation, messagePrefix string) {
+					for _, name := range manyNames() {
+						harborFake.failedMembers = append(harborFake.failedMembers, harbor.MemberFailure{
+							Operation: operation,
+							Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: name, RoleID: harbor.RoleGuest},
+							Err:       fmt.Errorf("group %q: unexpected status 500", name),
+						})
+					}
+
+					reconcileExpectingFailure()
+
+					expectFirstTenNamed("HarborMembersFailed", messagePrefix)
+				},
+				Entry("adding", harbor.OperationAdd,
+					"Failed to add these Harbor project members, retrying: "),
+				Entry("changing the role", harbor.OperationReRole,
+					"Failed to change the role of these Harbor project members, they still have the old role, retrying: "),
+				Entry("removing", harbor.OperationRemove,
+					"Failed to remove these Harbor project members, they still have access, retrying: "),
+			)
+
+			It("should name only the first few of many users Harbor does not know yet", func() {
+				harborFake.missingUsers = manyNames()
+
+				executeReconcile()
+
+				expectFirstTenNamed("HarborMembersPending", "Waiting for Harbor users to be provisioned: ")
 			})
 
-			It("should keep the Warning within what the API server accepts", func() {
+			It("should keep the Warning within what the API server accepts, and a failed removal in it", func() {
 				recorder := events.NewFakeRecorder(10)
 				reconciler.Recorder = recorder
 				harborAnswer := strings.Repeat("é", 256)
 				for _, name := range []string{adminGroup, editGroup, viewGroup} {
 					harborFake.failedMembers = append(harborFake.failedMembers, harbor.MemberFailure{
-						Member: harbor.ProjectMember{Kind: harbor.MemberGroup, Name: name, RoleID: harbor.RoleGuest},
-						Err:    fmt.Errorf("adding group %q: unexpected status 500: %s", name, harborAnswer),
+						Operation: harbor.OperationAdd,
+						Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: name, RoleID: harbor.RoleGuest},
+						Err:       fmt.Errorf("adding group %q: unexpected status 500: %s", name, harborAnswer),
 					})
 				}
+				harborFake.failedMembers = append(harborFake.failedMembers, harbor.MemberFailure{
+					Operation: harbor.OperationRemove,
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: "ex-team", RoleID: harbor.RoleGuest},
+					Err:       fmt.Errorf("removing group %q: unexpected status 403: %s", "ex-team", harborAnswer),
+				})
 
 				reconcileExpectingFailure()
 
@@ -867,6 +902,7 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(found).To(BeTrue())
 				Expect(len(note)).To(BeNumerically("<=", 1024))
 				Expect(utf8.ValidString(note)).To(BeTrue(), "the cut must not split a character")
+				Expect(note).To(ContainSubstring(`removing group "ex-team": unexpected status 403`))
 				Expect(note).To(ContainSubstring(`adding group "ops-leads": unexpected status 500`))
 			})
 		})
