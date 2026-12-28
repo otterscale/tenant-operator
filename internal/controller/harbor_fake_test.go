@@ -31,14 +31,9 @@ import (
 // its "write the image pull Secret" branch.
 type fakeHarborClient struct {
 	// missingUsers drives the HarborMembersPending path.
-	missingUsers []string
-	// failedMembers are reported as members whose sync failed, driving the
-	// HarborMembersFailed path.
+	missingUsers  []string
 	failedMembers []harbor.MemberFailure
-	// membersErr fails the member sync as a whole. The real client does so when
-	// it cannot list the project's members, before it changes any of them
-	// (ReconcileProjectMembers in internal/harbor).
-	membersErr error
+	membersErr    error
 	// robotExists makes EnsureRobot report the robot as pre-existing, so it
 	// returns no credentials — the state that forces the caller to choose between
 	// leaving the image pull Secret alone and refreshing the secret.

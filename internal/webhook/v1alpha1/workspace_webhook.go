@@ -40,9 +40,7 @@ import (
 // Both hooks look up Workspaces and Namespaces through mgr.GetAPIReader()
 // rather than the cached client: a cache lagging the API server by a moment
 // would admit the very name conflicts these checks exist to prevent, and
-// workspaces are few enough that the extra round trip costs nothing. The
-// validator's Client, which is the cached client, is used only for the
-// authorization checks.
+// workspaces are few enough that the extra round trip costs nothing.
 func SetupWorkspaceWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &tenantv1alpha1.Workspace{}).
 		WithDefaulter(&WorkspaceCustomDefaulter{
@@ -166,9 +164,6 @@ func defaultMemberLabels(ws *tenantv1alpha1.Workspace) {
 // update and delete require an admin member, a member of an admin group, or a
 // cluster-privileged identity. On create and update it also refuses a group
 // subject that already carries the operator's group prefix.
-//
-// The authorization and validation logic itself lives in internal/workspace/
-// for testability.
 type WorkspaceCustomValidator struct {
 	// Reader looks up existing Workspaces and Namespaces to check that the
 	// target namespace can still be claimed. Must be uncached — see
@@ -215,11 +210,6 @@ func (v *WorkspaceCustomValidator) ValidateCreate(ctx context.Context, ws *tenan
 	return nil, workspace.ValidateGroupSubjects(ctx, v.Client, ws)
 }
 
-// ValidateUpdate ensures only workspace admins, as members or through an admin
-// group, (or privileged identities) can modify an existing Workspace. It checks
-// the old object, so a user cannot grant themselves or their group admin and
-// approve it in the same request. The group subjects are checked on the new
-// object.
 func (v *WorkspaceCustomValidator) ValidateUpdate(ctx context.Context, oldWorkspace, newWorkspace *tenantv1alpha1.Workspace) (admission.Warnings, error) {
 	log.FromContext(ctx).Info("Validating Workspace update", "name", newWorkspace.GetName())
 
@@ -235,8 +225,6 @@ func (v *WorkspaceCustomValidator) ValidateUpdate(ctx context.Context, oldWorksp
 	return nil, workspace.ValidateGroupSubjects(ctx, v.Client, newWorkspace)
 }
 
-// ValidateDelete ensures only workspace admins, as members or through an admin
-// group, (or privileged identities) can delete a Workspace.
 func (v *WorkspaceCustomValidator) ValidateDelete(ctx context.Context, ws *tenantv1alpha1.Workspace) (admission.Warnings, error) {
 	log.FromContext(ctx).Info("Validating Workspace deletion", "name", ws.GetName())
 

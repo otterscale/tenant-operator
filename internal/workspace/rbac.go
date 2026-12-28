@@ -41,8 +41,6 @@ const (
 	DefaultGroupPrefix = "oidc:"
 )
 
-// OperatorGroupPrefix returns the prefix of the Kubernetes groups that
-// Workspace groups are bound as.
 func OperatorGroupPrefix(ctx context.Context, c client.Client) (string, error) {
 	globalConfig, err := operatorConfigData(ctx, c)
 	if err != nil {
@@ -54,15 +52,6 @@ func OperatorGroupPrefix(ctx context.Context, c client.Client) (string, error) {
 	return DefaultGroupPrefix, nil
 }
 
-// ValidateGroupSubjects refuses a group whose subject already starts with the
-// operator's group prefix. roleSubjects adds the prefix, so such a subject would
-// be bound under the prefix twice, which no token carries: the group would get
-// no access, and the Workspace would still report Ready.
-//
-// The prefix is operator config, so this cannot be a rule of the CRD. The
-// config is read only when ws has groups, so a workspace without any never
-// fails on it; when it cannot be read, the error is returned rather than the
-// subjects let through unchecked.
 func ValidateGroupSubjects(ctx context.Context, c client.Client, ws *tenantv1alpha1.Workspace) error {
 	if len(ws.Spec.Groups) == 0 {
 		return nil
@@ -81,9 +70,6 @@ func ValidateGroupSubjects(ctx context.Context, c client.Client, ws *tenantv1alp
 	return nil
 }
 
-// roleSubjects returns the RBAC subjects holding each role in w: members as
-// Users, groups as Groups named groupPrefix + subject. A role nobody holds has no
-// entry, which makes this the one place that decides which roles are held.
 func roleSubjects(w *tenantv1alpha1.Workspace, groupPrefix string) map[tenantv1alpha1.MemberRole][]rbacv1.Subject {
 	subjectsByRole := make(map[tenantv1alpha1.MemberRole][]rbacv1.Subject)
 	for _, member := range w.Spec.Members {
@@ -103,10 +89,7 @@ func roleSubjects(w *tenantv1alpha1.Workspace, groupPrefix string) map[tenantv1a
 	return subjectsByRole
 }
 
-// HeldRoles returns the roles some member or group of w holds, most privileged
-// first: the roles ReconcileRoleBindings keeps a RoleBinding for.
 func HeldRoles(w *tenantv1alpha1.Workspace) []tenantv1alpha1.MemberRole {
-	// The prefix only changes subject names, never which roles are held.
 	subjectsByRole := roleSubjects(w, "")
 	var held []tenantv1alpha1.MemberRole
 	for _, role := range tenantv1alpha1.AllMemberRoles() {
@@ -117,7 +100,6 @@ func HeldRoles(w *tenantv1alpha1.Workspace) []tenantv1alpha1.MemberRole {
 	return held
 }
 
-// ReconcileRoleBindings binds each role to its members and groups.
 func ReconcileRoleBindings(ctx context.Context, c client.Client, scheme *runtime.Scheme, w *tenantv1alpha1.Workspace, version string) error {
 	groupPrefix, err := OperatorGroupPrefix(ctx, c)
 	if err != nil {

@@ -270,9 +270,6 @@ var _ = Describe("Workspace Webhook", func() {
 
 })
 
-// newAccessReviewDenyingClient answers every SubjectAccessReview "not
-// allowed", so only the workspace's own member and group lists can authorize
-// a caller.
 func newAccessReviewDenyingClient() client.Client {
 	s := runtime.NewScheme()
 	Expect(corev1.AddToScheme(s)).To(Succeed())
@@ -291,8 +288,6 @@ func newAccessReviewDenyingClient() client.Client {
 		Build()
 }
 
-// newGroupAdminAdmissionContext returns a context carrying an admission
-// request from user.
 func newGroupAdminAdmissionContext(user authenticationv1.UserInfo) context.Context {
 	return admission.NewContextWithRequest(context.Background(), admission.Request{UserInfo: user})
 }
@@ -335,8 +330,6 @@ var _ = Describe("Workspace Validator group admins", func() {
 		Expect(err).NotTo(HaveOccurred())
 	})
 
-	// The update is judged against the workspace as it was, so promoting one's
-	// own group and using the promotion cannot happen in one request.
 	It("should deny promoting the caller's own group to admin", func() {
 		newWs := oldWs.DeepCopy()
 		newWs.Spec.Groups[0].Role = tenantv1alpha1.MemberRoleAdmin
@@ -362,8 +355,6 @@ var _ = Describe("Workspace Validator group admins", func() {
 	})
 })
 
-// newGroupPrefixReader returns an empty reader that can list Workspaces and
-// look up Namespaces, which validating a create needs.
 func newGroupPrefixReader() client.Reader {
 	s := runtime.NewScheme()
 	Expect(corev1.AddToScheme(s)).To(Succeed())
@@ -371,9 +362,6 @@ func newGroupPrefixReader() client.Reader {
 	return fake.NewClientBuilder().WithScheme(s).Build()
 }
 
-// newGroupPrefixClient returns a client whose operator config holds config; a
-// nil config means no ConfigMap. With getErr set, every ConfigMap read fails
-// with it, as it does while the API server cannot be reached.
 func newGroupPrefixClient(config map[string]string, getErr error) client.Client {
 	s := runtime.NewScheme()
 	Expect(corev1.AddToScheme(s)).To(Succeed())
@@ -396,13 +384,9 @@ func newGroupPrefixClient(config map[string]string, getErr error) client.Client 
 	}).Build()
 }
 
-// The operator adds the group prefix itself. A subject given with it would be
-// bound under the prefix twice, which no token carries: the group would get no
-// access, and the Workspace would still report Ready.
 var _ = Describe("Workspace Validator group prefix", func() {
 	var (
-		ws *tenantv1alpha1.Workspace
-		// A privileged caller, so that nothing but the group list is in question.
+		ws   *tenantv1alpha1.Workspace
 		root authenticationv1.UserInfo
 	)
 
@@ -470,8 +454,6 @@ var _ = Describe("Workspace Validator group prefix", func() {
 		)))
 	})
 
-	// Admitting unchecked would let through the very subjects the check is
-	// there for, so a config that cannot be read refuses the request.
 	It("should refuse a workspace with groups while the operator config cannot be read", func() {
 		validator := newValidator(newGroupPrefixClient(nil, errors.New("the API server is away")))
 

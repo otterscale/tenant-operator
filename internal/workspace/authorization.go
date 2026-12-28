@@ -81,8 +81,6 @@ func AuthorizeModification(ctx context.Context, c client.Client, userInfo authen
 		return nil
 	}
 
-	// A failed group check admits nobody but does not stop the cluster-wide
-	// check: a cluster admin is not held up by the operator config.
 	groupAdmin, groupErr := isWorkspaceGroupAdmin(ctx, c, userInfo, workspace)
 	if groupAdmin {
 		return nil
@@ -169,10 +167,6 @@ func ValidateWorkspaceName(name string) error {
 	return nil
 }
 
-// isWorkspaceGroupAdmin reports whether one of the user's groups is a Group
-// subject of workspace's admin RoleBinding, as roleSubjects names it. The
-// operator config is read only when workspace has an admin group, so a
-// workspace without one never fails on it.
 func isWorkspaceGroupAdmin(ctx context.Context, c client.Client, userInfo authenticationv1.UserInfo, workspace *tenantv1alpha1.Workspace) (bool, error) {
 	hasAdminGroup := slices.ContainsFunc(workspace.Spec.Groups, func(g tenantv1alpha1.WorkspaceGroup) bool {
 		return g.Role == tenantv1alpha1.MemberRoleAdmin

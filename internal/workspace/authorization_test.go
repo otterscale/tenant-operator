@@ -136,8 +136,6 @@ var _ = Describe("AuthorizeCreation", func() {
 				authenticationv1.UserInfo{Username: "mallory", Groups: []string{"system:authenticated"}}, false),
 		)
 
-		// The creator vouches for the workspace's first admin; a group anyone
-		// could later be added to does not.
 		It("should deny a creator who is admin only through a group", func() {
 			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
 				{Subject: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin},
@@ -217,8 +215,6 @@ var _ = Describe("AuthorizeModification", func() {
 		)
 	})
 
-	// Groups arrive in the caller's identity already prefixed (the OtterScale
-	// server prepends "oidc:"), while spec.groups holds the bare names.
 	Context("group roles", func() {
 		BeforeEach(func() {
 			ctx = context.Background()
@@ -258,14 +254,10 @@ var _ = Describe("AuthorizeModification", func() {
 				authenticationv1.UserInfo{Username: "oidc:dev-admins"}, false),
 		)
 
-		// Only a Group subject of the admin RoleBinding stands for a group. A
-		// personal admin whose subject reads like a prefixed group name is a User
-		// subject, and admits nobody for belonging to a group of that name.
 		It("should deny a caller whose group is named like a personal admin's subject", func() {
 			ws = newWorkspace([]tenantv1alpha1.WorkspaceMember{
 				{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "oidc:dev-team"},
 			})
-			// An unrelated admin group, so the group rule is in play at all.
 			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
 				{Subject: "ops-leads", Role: tenantv1alpha1.MemberRoleAdmin},
 			}
@@ -291,9 +283,6 @@ var _ = Describe("AuthorizeModification", func() {
 				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, ws)).NotTo(Succeed())
 		})
 
-		// Without the prefix the operator cannot tell whose groups match, so no
-		// group admits anyone; the other ways in still work, and a workspace
-		// with no admin group never needs the prefix at all.
 		Context("when the operator config cannot be read", func() {
 			BeforeEach(func() {
 				c = interceptor.NewClient(newFakeClient([]string{"super-admin"}).(client.WithWatch), interceptor.Funcs{

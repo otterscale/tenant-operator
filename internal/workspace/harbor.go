@@ -114,10 +114,6 @@ func IsOperatorSecret(obj client.Object) bool {
 
 // ReconcileHarbor ensures the Harbor project, robot account, docker-registry
 // Secret and default ServiceAccount imagePullSecrets are configured.
-//
-// Returns the members the sync left out of line: users Harbor has no account
-// for yet, and members whose add, re-role or removal failed. The rest of
-// reconcile completes normally; the caller reports them and retries.
 func ReconcileHarbor(
 	ctx context.Context,
 	c client.Client,
@@ -166,8 +162,6 @@ func ReconcileHarbor(
 		logger.Info("Some Harbor users do not exist yet; skipping and will retry on next reconcile",
 			"missing", memberSync.MissingUsers)
 	}
-	// Logged here as well as reported by the caller: when a later step of this
-	// pass fails, the sync result is dropped with it.
 	for _, f := range memberSync.Failed {
 		logger.Error(f.Err, "Failed to sync Harbor project member; will retry on next reconcile",
 			"operation", string(f.Operation), "member", f.Member.String())

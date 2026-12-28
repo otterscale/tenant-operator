@@ -102,8 +102,6 @@ var _ = Describe("Workspace Controller", func() {
 		}, timeout, interval).Should(Succeed())
 	}
 
-	// applyOperatorConfig writes data as the whole tenant-operator-config
-	// ConfigMap, deleted again once the spec ends.
 	applyOperatorConfig := func(data map[string]string) {
 		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
 			Name: ws.OperatorNamespace,
@@ -551,8 +549,6 @@ var _ = Describe("Workspace Controller", func() {
 			viewGroup  = "auditors"
 		)
 
-		// The subjects the operator is expected to bind, written out literally so
-		// the expectations do not reuse the operator's own prefixing.
 		userSubject := func(name string) rbacv1.Subject {
 			return rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: name}
 		}
@@ -633,8 +629,6 @@ var _ = Describe("Workspace Controller", func() {
 		})
 
 		Context("with a ServiceAccount member in a group's role", func() {
-			// The member's subject is mirrored into a label key, so it must be
-			// label-safe.
 			const reporterSA = "ci-reporter"
 
 			BeforeEach(func() {
@@ -643,8 +637,6 @@ var _ = Describe("Workspace Controller", func() {
 				})
 			})
 
-			// A ServiceAccount member is bound as a User subject, like any other
-			// member; a group in the same role only adds a subject beside it.
 			It("should bind both the ServiceAccount member and the group", func() {
 				fullyReconcile()
 
@@ -660,8 +652,6 @@ var _ = Describe("Workspace Controller", func() {
 			})
 		})
 
-		// A member and a group may share a name. They stay two subjects in the
-		// cluster and two members in Harbor, each with its own role.
 		Context("with a member and a group of the same name", func() {
 			BeforeEach(func() {
 				workspace.Spec.Members = []tenantv1alpha1.WorkspaceMember{
@@ -688,8 +678,6 @@ var _ = Describe("Workspace Controller", func() {
 		})
 
 		Context("in Harbor", func() {
-			// Harbor matches a group member against the token's groups claim,
-			// which carries the bare client role name, so no prefix is added.
 			It("should add each group as a group member under its own name", func() {
 				fullyReconcile()
 
@@ -719,10 +707,6 @@ var _ = Describe("Workspace Controller", func() {
 				))
 			})
 
-			// The client syncs every other member past one Harbor rejects; the
-			// workspace must likewise reconcile on, so the resources synced after
-			// Harbor and the status do not wait on that member. Access in the
-			// cluster is synced before Harbor, and waits on it in no case.
 			It("should reconcile past a group Harbor rejects, name it on Ready, and recover on retry", func() {
 				rejected := harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper}
 				harborFake.failedMembers = []harbor.MemberFailure{{
@@ -763,9 +747,6 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(err).To(HaveOccurred(), "the failure goes back to controller-runtime for a retry")
 			}
 
-			// The status flips to Ready=False on this pass. A "Reconciled" event
-			// for that flip would read as success, and the failure would then
-			// show in no event at all.
 			It("should record one Warning carrying the failure, and no Reconciled event", func() {
 				recorder := events.NewFakeRecorder(10)
 				reconciler.Recorder = recorder
@@ -783,9 +764,6 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(note).To(ContainSubstring(`adding group "dev-team": adding project member: unexpected status 500`))
 			})
 
-			// A member whose removal failed is no longer in the spec and still
-			// gets into the project: the opposite of a member not added yet, so
-			// the two must not read alike.
 			It("should say that a member whose removal failed still has access", func() {
 				harborFake.failedMembers = []harbor.MemberFailure{{
 					Operation: harbor.OperationAdd,
@@ -808,10 +786,6 @@ var _ = Describe("Workspace Controller", func() {
 						`Failed to remove these Harbor project members, they still have access, retrying: user "left-the-team"`))
 			})
 
-			// The CRD limits a condition message to 32768 characters, and a
-			// workspace may list 256 groups with names of 255: naming every one
-			// would make the status patch fail on each retry, leaving the
-			// failure off the status altogether.
 			It("should name only the first few of many failed members", func() {
 				groupName := func(i int) string {
 					return fmt.Sprintf("group-%03d-%s", i, strings.Repeat("x", 245))
@@ -837,10 +811,6 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(readyCond.Message).NotTo(ContainSubstring(groupName(10)))
 			})
 
-			// The API server rejects an event whose note is over 1024 bytes
-			// ("can have at most 1024 characters", measured on the envtest API
-			// server), and a rejected event is lost. Each Harbor answer can be
-			// 512 bytes long, so a few failures are enough to get there.
 			It("should keep the Warning within what the API server accepts", func() {
 				recorder := events.NewFakeRecorder(10)
 				reconciler.Recorder = recorder
@@ -864,9 +834,6 @@ var _ = Describe("Workspace Controller", func() {
 			})
 		})
 
-		// The RoleBindings are synced before anything that needs Harbor, so a
-		// pass grants and revokes access in the cluster whatever Harbor does.
-		// The pass still fails, and is retried for the registry's sake.
 		Context("when Harbor cannot be used at all", func() {
 			dropAdminGroup := func() {
 				fetchResource(workspace, resourceName, "")
@@ -993,8 +960,6 @@ var _ = Describe("Workspace Controller", func() {
 			Expect(ws.IsOwned(refs, "other")).To(BeFalse())
 		})
 
-		// Existing clusters already hold RoleBindings under these names; a new
-		// name would leave the old binding behind, still granting the role.
 		It("should keep the role RoleBinding names stable", func() {
 			Expect(ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleAdmin)).To(Equal("workspace-role-binding-admin"))
 			Expect(ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleEdit)).To(Equal("workspace-role-binding-edit"))

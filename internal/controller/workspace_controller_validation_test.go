@@ -309,8 +309,6 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 		})
 	})
 
-	// The caller's groups reach the webhook as the API server reports them:
-	// already prefixed, next to the groups every authenticated user is in.
 	Context("Admission Policy - Update/Delete Authorization through a group", func() {
 		var (
 			groupAdminClient  client.Client
@@ -351,7 +349,6 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 
 			Expect(groupAdminClient.Delete(ctx, &w)).To(Succeed())
 
-			// Already gone; keep AfterEach from deleting it again.
 			workspace = nil
 		})
 
@@ -441,8 +438,6 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 			}
 		}
 
-		// Group subjects are identity-provider names, not Kubernetes object names,
-		// and Keycloak caps a client role name at 255 characters.
 		It("should accept any non-empty subject up to 255 characters", func() {
 			workspace = workspaceWithGroups(
 				tenantv1alpha1.WorkspaceGroup{Subject: "R&D Team/中文_01", Role: tenantv1alpha1.MemberRoleEdit},
@@ -462,8 +457,6 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 			Expect(err.Error()).To(ContainSubstring("at least 1 chars long"))
 		})
 
-		// A subject with stray whitespace never matches the name in the token, so it
-		// would silently grant nothing.
 		DescribeTable("should reject a blank or whitespace-padded group subject, naming the entry",
 			func(name string) {
 				workspace = workspaceWithGroups(
@@ -480,7 +473,6 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 			Entry("a leading space", " dev-ops"),
 			Entry("a trailing space", "dev-ops "),
 			Entry("a trailing newline", "dev-ops\n"),
-			// Unicode whitespace counts too, as in Go's strings.TrimSpace.
 			Entry("a leading ideographic space", "　dev-ops"),
 		)
 
@@ -517,7 +509,6 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 			Expect(err.Error()).To(ContainSubstring("may not be more than 255"))
 		})
 
-		// Two entries for one subject would grant it two contradictory roles.
 		It("should reject a group subject listed twice, naming the duplicate", func() {
 			workspace = workspaceWithGroups(
 				tenantv1alpha1.WorkspaceGroup{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
@@ -543,9 +534,6 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 			Expect(err.Error()).To(ContainSubstring("Duplicate value"))
 		})
 
-		// The operator adds the group prefix, so a subject that already has it
-		// would be bound under the prefix twice and match nobody. The prefix is
-		// operator config, so the webhook refuses it rather than a CRD rule.
 		It("should reject a group subject that already carries the group prefix, naming the entry", func() {
 			workspace = workspaceWithGroups(
 				tenantv1alpha1.WorkspaceGroup{Subject: "ops-leads", Role: tenantv1alpha1.MemberRoleAdmin},

@@ -94,8 +94,6 @@ func (r *WorkspaceReconciler) harborClient(creds *workspace.HarborCredentials) h
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=helmrepositories,verbs=get;list;watch;create;update;patch;delete
 
-// reasonHarborMembersFailed is the Ready condition reason, and the Warning
-// event reason, of a pass that left Harbor project members out of sync.
 const reasonHarborMembersFailed = "HarborMembersFailed"
 
 // missingHarborMembersRequeue bounds how long a member waits to be added after
@@ -142,9 +140,6 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
-	// Members whose sync failed are retried with controller-runtime's backoff,
-	// like any other failure. The status already names them; the Warning event
-	// carries why, as handleReconcileError does for a failure of the whole pass.
 	if len(harborMembers.Failed) > 0 {
 		errs := make([]error, 0, len(harborMembers.Failed))
 		for _, f := range harborMembers.Failed {
@@ -165,14 +160,10 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 }
 
 // reconcileResources orchestrates the domain-level resource sync in order.
-// Returns the Harbor members the sync left out of line.
 func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv1alpha1.Workspace) (harbor.MemberSync, error) {
 	if err := workspace.ReconcileNamespace(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
 		return harbor.MemberSync{}, err
 	}
-	// Ahead of everything that needs Harbor: a group or member taken out of the
-	// spec must lose its access in the namespace while Harbor is down, rejects
-	// the credentials, or has no credentials Secret yet.
 	if err := workspace.ReconcileRoleBindings(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
 		return harbor.MemberSync{}, err
 	}
@@ -248,9 +239,6 @@ const maxEventNoteBytes = 1024
 // EventRecorder.Eventf treats note as a format string, so an error text passed
 // straight through would render its %-verbs as %!s(MISSING) — and Harbor error
 // notes carry percent-encoded response bodies. Hence the %s placeholder.
-//
-// The API server rejects a note over maxEventNoteBytes and the event is then
-// lost, so a longer message is cut short.
 func (r *WorkspaceReconciler) eventf(w *tenantv1alpha1.Workspace, eventType, reason, message string) {
 	if len(message) > maxEventNoteBytes {
 		const ellipsis = "..."
@@ -448,9 +436,6 @@ func (r *WorkspaceReconciler) allWorkspaceRequests(ctx context.Context) []reconc
 }
 
 // updateStatus computes the status from the observed state and patches it.
-// Harbor members left out of line set Ready=False so the partial state is
-// visible to users: HarborMembersFailed when the sync of some failed, else
-// HarborMembersPending when some users have no Harbor account yet.
 func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha1.Workspace, harborMembers harbor.MemberSync) error {
 	newStatus := w.Status.DeepCopy()
 	newStatus.ObservedGeneration = w.Generation
@@ -459,7 +444,6 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 		Name: w.Spec.Namespace,
 	}
 
-	// HeldRoles has a deterministic order, which prevents status flapping.
 	newStatus.RoleBindingRefs = nil
 	for _, role := range workspace.HeldRoles(w) {
 		newStatus.RoleBindingRefs = append(newStatus.RoleBindingRefs, tenantv1alpha1.ResourceReference{
@@ -551,8 +535,6 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 			return fmt.Errorf("patching Workspace status: %w", err)
 		}
 		log.FromContext(ctx).Info("Workspace status updated")
-		// A pass whose member sync failed gets a Warning from Reconcile instead;
-		// "Reconciled" beside it would read as success.
 		if len(harborMembers.Failed) == 0 {
 			r.Recorder.Eventf(w, nil, corev1.EventTypeNormal, "Reconciled", "Reconcile",
 				"Workspace resources reconciled for namespace %s", w.Spec.Namespace)
@@ -562,13 +544,6 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 	return nil
 }
 
-// failedHarborMembersMessage names, for the Ready condition, the members whose
-// sync failed. Only the names go here; what went wrong is in the Warning event
-// and in the reconcile error logged for the retry.
-//
-// Removals are told apart because they mean the opposite for access: a member
-// not added or not re-roled lacks access the spec grants, while one not removed
-// keeps access the spec no longer grants.
 func failedHarborMembersMessage(failures []harbor.MemberFailure) string {
 	notSynced := make([]string, 0, len(failures))
 	notRemoved := make([]string, 0, len(failures))
@@ -599,8 +574,6 @@ func failedHarborMembersMessage(failures []harbor.MemberFailure) string {
 // make the status patch itself fail.
 const maxNamesInConditionMessage = 10
 
-// firstFewNames lists names for a condition message, giving the count and only
-// the first maxNamesInConditionMessage when there are more.
 func firstFewNames(names []string) string {
 	if len(names) <= maxNamesInConditionMessage {
 		return strings.Join(names, ", ")

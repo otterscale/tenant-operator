@@ -324,31 +324,19 @@ const (
 	harborMemberPageSizeMax     = 100
 )
 
-// fakeHarborMembers serves a project's member API the way Harbor v2.15.4 does,
-// holding the members as state so a test checks the outcome rather than the
-// requests. Sources, all at v2.15.4: api/v2.0/swagger.yaml (page defaults to 1,
+// fakeHarborMembers serves a project's member API the way Harbor v2.15.4 does.
+// Sources, all at v2.15.4: api/v2.0/swagger.yaml (page defaults to 1,
 // page_size as above), src/pkg/member/dao/dao.go (members ordered by
 // entity_name only) and src/controller/member/controller.go (adding a member
 // that is already there is ErrDuplicateProjectMember, a ConflictError: 409).
-//
-// Requests outside what the client is meant to send, such as a page larger than
-// Harbor serves or a member id it never listed, fail the test instead of
-// getting a made-up answer.
 type fakeHarborMembers struct {
-	t       *testing.T
-	members []existingMember
-	nextID  int
-	// failGroupAdd names a group whose add Harbor answers with a 500.
-	failGroupAdd string
-	// failUpdate and failRemove name a member whose re-role, or removal, Harbor
-	// answers with a 500.
+	t                      *testing.T
+	members                []existingMember
+	nextID                 int
+	failGroupAdd           string
 	failUpdate, failRemove string
-	// listPages counts member list requests, so a test can tell the pages were
-	// actually walked.
-	listPages int
-	// adds counts add requests, so a test can tell a member already there was
-	// not added again: Harbor's 409 for that is taken as success.
-	adds int
+	listPages              int
+	adds                   int
 }
 
 func newFakeHarborMembers(t *testing.T, members ...existingMember) *fakeHarborMembers {
@@ -356,8 +344,6 @@ func newFakeHarborMembers(t *testing.T, members ...existingMember) *fakeHarborMe
 	return &fakeHarborMembers{t: t, members: slices.Clone(members), nextID: 1000}
 }
 
-// fakeHarborMemberUsers returns n user members named user-001 … with the given
-// role and ids 1…n.
 func fakeHarborMemberUsers(n, roleID int) []existingMember {
 	members := make([]existingMember, 0, n)
 	for i := 1; i <= n; i++ {
@@ -464,14 +450,11 @@ func (f *fakeHarborMembers) add(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-// internalError answers the way Harbor does for a failure of its own.
 func (f *fakeHarborMembers) internalError(w http.ResponseWriter) {
 	w.WriteHeader(http.StatusInternalServerError)
 	_, _ = w.Write([]byte(`{"errors":[{"code":"UNKNOWN","message":"internal error"}]}`))
 }
 
-// memberIndex finds the member a per-member request addresses. The client only
-// addresses members it listed, so an unknown id fails the test.
 func (f *fakeHarborMembers) memberIndex(w http.ResponseWriter, r *http.Request) int {
 	id, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, membersPath+"/"))
 	if err == nil {
@@ -518,7 +501,6 @@ func (f *fakeHarborMembers) remove(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// assertMembers fails the test unless Harbor holds exactly want.
 func (f *fakeHarborMembers) assertMembers(want ...ProjectMember) {
 	f.t.Helper()
 	got := make(map[ProjectMember]bool, len(f.members))
@@ -536,17 +518,11 @@ func (f *fakeHarborMembers) assertMembers(want ...ProjectMember) {
 	}
 }
 
-// Harbor pages the member list. Members past the first page must still count as
-// present: otherwise they are added again, the ones removed from the workspace
-// stay, and re-roling them hits a 409 that leaves the old role.
 func TestReconcileProjectMembers_ReadsEveryPage(t *testing.T) {
-	// 250 members span three pages even at Harbor's maximum page size.
 	fake := newFakeHarborMembers(t, fakeHarborMemberUsers(250, RoleDeveloper)...)
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 
-	// Keep everyone but the last and make the second-to-last a guest: both sort
-	// past every page boundary.
 	desired := make([]ProjectMember, 0, 249)
 	for _, m := range fakeHarborMemberUsers(249, RoleDeveloper) {
 		role := m.RoleID
@@ -570,8 +546,6 @@ func TestReconcileProjectMembers_ReadsEveryPage(t *testing.T) {
 	}
 }
 
-// A group is added by the name it has in the workspace, which Harbor matches
-// against the groups claim of the token.
 func TestReconcileProjectMembers_AddsGroupMember(t *testing.T) {
 	fake := newFakeHarborMembers(t)
 	srv := httptest.NewServer(fake)
@@ -610,9 +584,6 @@ func TestReconcileProjectMembers_UpdatesAndRemovesGroupMembers(t *testing.T) {
 	fake.assertMembers(desired...)
 }
 
-// Harbor keys a member by kind and name together, so a user and a group of the
-// same name are two members: syncing one must neither re-role nor remove the
-// other.
 func TestReconcileProjectMembers_SameNameUserAndGroupStayApart(t *testing.T) {
 	fake := newFakeHarborMembers(t,
 		existingMember{ID: 1, Kind: MemberUser, Name: "ops", RoleID: RoleDeveloper},
@@ -622,8 +593,6 @@ func TestReconcileProjectMembers_SameNameUserAndGroupStayApart(t *testing.T) {
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 
-	// The user ops keeps its role, the group ops is re-roled, the group alice is
-	// not wanted and the user alice is new.
 	desired := []ProjectMember{
 		{Kind: MemberUser, Name: "ops", RoleID: RoleDeveloper},
 		{Kind: MemberGroup, Name: "ops", RoleID: RoleProjectAdmin},
@@ -637,8 +606,6 @@ func TestReconcileProjectMembers_SameNameUserAndGroupStayApart(t *testing.T) {
 	fake.assertMembers(desired...)
 }
 
-// Group support must leave the request for a user as it was: Harbor finds the
-// user by username.
 func TestReconcileProjectMembers_AddsUserByUsername(t *testing.T) {
 	var bodies []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -669,17 +636,12 @@ func TestReconcileProjectMembers_AddsUserByUsername(t *testing.T) {
 	}
 }
 
-// One member Harbor will not take must not hold up the others: stopping at it
-// would leave members removed from the workspace in the project, still able to
-// pull. The failure comes back naming the member, for the workspace status.
 func TestReconcileProjectMembers_FailedAddLeavesTheRestSynced(t *testing.T) {
 	fake := newFakeHarborMembers(t,
 		existingMember{ID: 1, Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
 		existingMember{ID: 2, Kind: MemberUser, Name: "removed-user", RoleID: RoleDeveloper},
 		existingMember{ID: 3, Kind: MemberGroup, Name: "added-by-hand", RoleID: RoleDeveloper},
 	)
-	// dev-team comes before ops and bob in desired, and removals come after the
-	// adds, so a sync that stopped at it would skip all of them.
 	fake.failGroupAdd = "dev-team"
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
@@ -706,9 +668,6 @@ func TestReconcileProjectMembers_FailedAddLeavesTheRestSynced(t *testing.T) {
 	}
 }
 
-// What a failure means for access depends on what was being done: a member not
-// added has none, one not re-roled keeps its old role, and one not removed
-// still gets in. The failure says which, so the workspace status can too.
 func TestReconcileProjectMembers_FailureNamesItsOperation(t *testing.T) {
 	fake := newFakeHarborMembers(t,
 		existingMember{ID: 1, Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
@@ -735,8 +694,6 @@ func TestReconcileProjectMembers_FailureNamesItsOperation(t *testing.T) {
 		Operation MemberOperation
 		Member    ProjectMember
 	}
-	// A failed re-role names the role that was wanted; a failed removal the
-	// role the member still holds.
 	want := []failed{
 		{OperationAdd, ProjectMember{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper}},
 		{OperationReRole, ProjectMember{Kind: MemberGroup, Name: "ops", RoleID: RoleDeveloper}},
@@ -751,8 +708,6 @@ func TestReconcileProjectMembers_FailureNamesItsOperation(t *testing.T) {
 	}
 }
 
-// Without the member list nothing can be compared, so that is the one failure
-// that fails the whole sync.
 func TestReconcileProjectMembers_ListFailureIsAnError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == membersPath {
@@ -774,17 +729,12 @@ func TestReconcileProjectMembers_ListFailureIsAnError(t *testing.T) {
 
 // harborMemberListPage is one page of a project's members as Harbor v2.15.4
 // writes it: the fields of ProjectMemberEntity in api/v2.0/swagger.yaml, filled
-// in by toProjectMemberResp in src/server/v2.0/handler/member.go. It is written
-// out rather than encoded from the client's own struct, so the field names the
-// client reads are checked against Harbor's. A user and a group share the name
-// ops, so only entity_type tells them apart.
+// in by toProjectMemberResp in src/server/v2.0/handler/member.go.
 const harborMemberListPage = `[
 	{"entity_id":7,"entity_name":"ops","entity_type":"u","id":1,"project_id":4,"role_id":2,"role_name":"developer"},
 	{"entity_id":5,"entity_name":"ops","entity_type":"g","id":2,"project_id":4,"role_id":3,"role_name":"guest"}
 ]`
 
-// A member read under the wrong field name looks absent or differently roled,
-// and would be added, re-roled or removed on every sync.
 func TestReconcileProjectMembers_ReadsHarborsMemberFields(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == membersPath {
@@ -809,7 +759,6 @@ func TestReconcileProjectMembers_ReadsHarborsMemberFields(t *testing.T) {
 	}
 }
 
-// A member is re-roled at the id Harbor listed it under.
 func TestReconcileProjectMembers_ReRolesAtHarborsMemberID(t *testing.T) {
 	var updatedRoleIDs []int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -818,7 +767,6 @@ func TestReconcileProjectMembers_ReRolesAtHarborsMemberID(t *testing.T) {
 			_, _ = io.WriteString(w, harborMemberListPage)
 			return
 		}
-		// The group ops is listed with id 2.
 		if r.Method == http.MethodPut && r.URL.Path == membersPath+"/2" {
 			var body struct {
 				RoleID int `json:"role_id"`
@@ -849,8 +797,7 @@ func TestReconcileProjectMembers_ReRolesAtHarborsMemberID(t *testing.T) {
 
 // The request for a group, written out as Harbor reads it: member_group is a
 // UserGroup, whose group_type is 3 for an OIDC group (api/v2.0/swagger.yaml and
-// OIDCGroupType in src/common/const.go, both at v2.15.4). The body is compared
-// field by field, so the order the client writes the keys in does not matter.
+// OIDCGroupType in src/common/const.go, both at v2.15.4).
 func TestReconcileProjectMembers_AddsGroupByNameAndOIDCType(t *testing.T) {
 	var bodies []any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -905,10 +852,6 @@ func harborMemberRequestsFailing(harbor http.Handler, failing func(*http.Request
 	})
 }
 
-// A re-role or a removal Harbor will not take must not hold up the others
-// either: the failing ones come first in their loops here, so a sync that
-// stopped at one would leave the later re-role, the add and the later removal
-// undone. Both come back as failed, for the workspace status.
 func TestReconcileProjectMembers_FailedReRoleAndRemovalLeaveTheRestSynced(t *testing.T) {
 	fake := newFakeHarborMembers(t,
 		existingMember{ID: 1, Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
@@ -935,8 +878,6 @@ func TestReconcileProjectMembers_FailedReRoleAndRemovalLeaveTheRestSynced(t *tes
 		t.Fatalf("a failed member should not fail the sync, got: %v", err)
 	}
 
-	// bob keeps his old role and added-by-hand stays; everyone else is as
-	// desired.
 	fake.assertMembers(
 		ProjectMember{Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
 		ProjectMember{Kind: MemberUser, Name: "bob", RoleID: RoleDeveloper},
@@ -951,9 +892,6 @@ func TestReconcileProjectMembers_FailedReRoleAndRemovalLeaveTheRestSynced(t *tes
 	}
 }
 
-// assertFailedMembers fails the test unless sync reports exactly want as
-// failed. Members are told apart by kind and name, the part of a failure that
-// says which member to look at.
 func assertFailedMembers(t *testing.T, sync MemberSync, want ...memberKey) {
 	t.Helper()
 	got := make([]memberKey, 0, len(sync.Failed))

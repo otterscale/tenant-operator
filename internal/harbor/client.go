@@ -79,8 +79,6 @@ type Client interface {
 	RefreshRobotSecret(ctx context.Context, projectName string, robotName string) (*RobotCredentials, error)
 }
 
-// MemberKind tells Harbor's two kinds of project member apart. Its values are
-// Harbor's entity_type.
 type MemberKind string
 
 const (
@@ -96,24 +94,16 @@ const oidcGroupType = 3
 // members apart by kind and name together, so a user and a group may share a
 // name.
 type ProjectMember struct {
-	Kind MemberKind
-	// Name is a user's username or a group's name.
+	Kind   MemberKind
 	Name   string
 	RoleID int
 }
 
-// MemberSync reports the members a sync left out of line; every other member
-// was synced.
 type MemberSync struct {
-	// MissingUsers are the users Harbor has no account for yet. Harbor creates
-	// one on the user's first OIDC login.
 	MissingUsers []string
-	// Failed are the members whose add, re-role or removal failed: Harbor
-	// refused it, the request got no answer, or the client could not build it.
-	Failed []MemberFailure
+	Failed       []MemberFailure
 }
 
-// MemberOperation is what a sync does to bring one member in line.
 type MemberOperation string
 
 const (
@@ -122,16 +112,10 @@ const (
 	OperationRemove MemberOperation = "remove"
 )
 
-// MemberFailure is a member a sync could not bring in line, and why.
 type MemberFailure struct {
-	// Operation tells what the failure leaves behind: a member not added has
-	// no access, one not re-roled keeps its old role, and one not removed
-	// still has the access it had.
 	Operation MemberOperation
-	// Member carries the desired role, except for a failed removal: there it
-	// is the role the member still holds.
-	Member ProjectMember
-	Err    error
+	Member    ProjectMember
+	Err       error
 }
 
 // RobotCredentials holds the credentials returned by Harbor for a robot account.
@@ -235,7 +219,6 @@ func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName st
 		}
 	}
 
-	// Removed in a fixed order, so repeated failures read the same each time.
 	unwanted := slices.SortedFunc(maps.Values(existingByKey), func(a, b existingMember) int {
 		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Name, b.Name))
 	})
@@ -249,13 +232,11 @@ func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName st
 	return result, nil
 }
 
-// memberKey identifies a project member the way Harbor does.
 type memberKey struct {
 	kind MemberKind
 	name string
 }
 
-// String names the member for errors, e.g. group "dev-team".
 func (m ProjectMember) String() string {
 	noun := "member"
 	switch m.Kind {
@@ -270,9 +251,6 @@ func (m ProjectMember) String() string {
 // memberPageSize is the largest page Harbor's member list serves.
 const memberPageSize = 100
 
-// listProjectMembers reads every page of the project's member list. Harbor
-// pages it, ten to a page unless asked otherwise, and a member missed here
-// counts as absent: it would never be removed or re-roled.
 func (c *httpClient) listProjectMembers(ctx context.Context, basePath string) ([]existingMember, error) {
 	var all []existingMember
 	for page := 1; ; page++ {
@@ -282,7 +260,6 @@ func (c *httpClient) listProjectMembers(ctx context.Context, basePath string) ([
 			return nil, err
 		}
 		all = append(all, members...)
-		// A short page is the last one; Harbor answers past the end with none.
 		if len(members) < memberPageSize {
 			return all, nil
 		}
@@ -307,11 +284,6 @@ func (c *httpClient) listProjectMembersPage(ctx context.Context, path string) ([
 	return members, nil
 }
 
-// addProjectMember adds a user or group to the Harbor project.
-//
-// A group is named rather than addressed by id: Harbor looks it up by name and
-// type and creates it when it has none, so it need not wait for someone carrying
-// it to log in.
 func (c *httpClient) addProjectMember(ctx context.Context, basePath string, member ProjectMember) error {
 	body := map[string]any{
 		"role_id": member.RoleID,
@@ -336,8 +308,6 @@ func (c *httpClient) addProjectMember(ctx context.Context, basePath string, memb
 	defer func() { _ = resp.Body.Close() }()
 
 	switch {
-	// The member list was read in full, so a 409 means someone else added the
-	// member since; there is nothing left to add.
 	case resp.StatusCode == http.StatusCreated, resp.StatusCode == http.StatusConflict:
 		return nil
 	// The user has not been provisioned yet — Harbor creates users on first OIDC
