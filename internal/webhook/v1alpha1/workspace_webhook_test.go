@@ -489,6 +489,14 @@ var _ = Describe("Workspace Validator group prefix", func() {
 		Expect(err).To(MatchError(ContainSubstring("the API server is away")))
 	})
 
+	It("should refuse a workspace with groups while the configured prefix has surrounding whitespace", func() {
+		validator := newValidator(newGroupPrefixClient(map[string]string{workspace.GroupPrefixKey: "oidc:\n"}, nil))
+		ws.Spec.Groups = ws.Spec.Groups[:1]
+
+		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
+		Expect(err).To(MatchError(ContainSubstring("key GroupPrefix of ConfigMap otterscale-system/tenant-operator-config")))
+	})
+
 	It("should not read the operator config for a workspace without groups", func() {
 		validator := newValidator(newGroupPrefixClient(nil, errors.New("the API server is away")))
 		ws.Spec.Groups = nil

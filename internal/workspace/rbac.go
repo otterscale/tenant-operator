@@ -46,10 +46,15 @@ func OperatorGroupPrefix(ctx context.Context, c client.Client) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if prefix := globalConfig[GroupPrefixKey]; prefix != "" {
-		return prefix, nil
+	prefix := globalConfig[GroupPrefixKey]
+	if prefix == "" {
+		return DefaultGroupPrefix, nil
 	}
-	return DefaultGroupPrefix, nil
+	if prefix != strings.TrimSpace(prefix) {
+		return "", fmt.Errorf("key %s of ConfigMap %s/%s is %q: a group prefix must not start or end with whitespace",
+			GroupPrefixKey, OperatorNamespace, OperatorConfigName, prefix)
+	}
+	return prefix, nil
 }
 
 func ValidateGroupSubjects(ctx context.Context, c client.Client, ws *tenantv1alpha1.Workspace) error {
@@ -101,9 +106,12 @@ func HeldRoles(w *tenantv1alpha1.Workspace) []tenantv1alpha1.MemberRole {
 }
 
 func ReconcileRoleBindings(ctx context.Context, c client.Client, scheme *runtime.Scheme, w *tenantv1alpha1.Workspace, version string) error {
-	groupPrefix, err := OperatorGroupPrefix(ctx, c)
-	if err != nil {
-		return err
+	var groupPrefix string
+	if len(w.Spec.Groups) > 0 {
+		var err error
+		if groupPrefix, err = OperatorGroupPrefix(ctx, c); err != nil {
+			return err
+		}
 	}
 	subjectsByRole := roleSubjects(w, groupPrefix)
 

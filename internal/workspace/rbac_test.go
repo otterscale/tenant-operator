@@ -17,8 +17,16 @@ limitations under the License.
 package workspace
 
 import (
+	"context"
 	"slices"
+	"strings"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	tenantv1alpha1 "github.com/otterscale/tenant-operator/api/v1alpha1"
 )
@@ -36,5 +44,46 @@ func TestHeldRolesKeepOneOrder(t *testing.T) {
 		if got := HeldRoles(w); !slices.Equal(got, tenantv1alpha1.AllMemberRoles()) {
 			t.Fatalf("HeldRoles = %v, want %v", got, tenantv1alpha1.AllMemberRoles())
 		}
+	}
+}
+
+func TestGroupPrefixWithSurroundingWhitespace(t *testing.T) {
+	t.Parallel()
+
+	for _, prefix := range []string{"oidc:\n", " oidc:", "oidc: ", "  "} {
+		t.Run(prefix, func(t *testing.T) {
+			t.Parallel()
+
+			scheme := runtime.NewScheme()
+			for _, add := range []func(*runtime.Scheme) error{
+				corev1.AddToScheme, rbacv1.AddToScheme, tenantv1alpha1.AddToScheme,
+			} {
+				if err := add(scheme); err != nil {
+					t.Fatalf("building scheme: %v", err)
+				}
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&corev1.ConfigMap{
+				Name:      OperatorConfigName,
+				Namespace: OperatorNamespace,
+				Data:      map[string]string{GroupPrefixKey: prefix},
+			}).Build()
+
+			w := workspaceForErrorTest()
+			w.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit}}
+			err := ReconcileRoleBindings(context.Background(), c, scheme, w, "v0")
+			if want := "key GroupPrefix of ConfigMap otterscale-system/tenant-operator-config"; err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %v, want it to name the %s", err, want)
+			}
+
+			w.Spec.Groups = nil
+			if err := ReconcileRoleBindings(context.Background(), c, scheme, w, "v0"); err != nil {
+				t.Errorf("a workspace without groups does not use the prefix, got: %v", err)
+			}
+			var binding rbacv1.RoleBinding
+			key := client.ObjectKey{Name: WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleAdmin), Namespace: w.Spec.Namespace}
+			if err := c.Get(context.Background(), key, &binding); err != nil {
+				t.Errorf("the members of a workspace without groups are not bound: %v", err)
+			}
+		})
 	}
 }
