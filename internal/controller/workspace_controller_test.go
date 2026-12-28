@@ -851,6 +851,30 @@ var _ = Describe("Workspace Controller", func() {
 						`Waiting for Harbor users to be provisioned: admin-user`))
 			})
 
+			It("should report an operation it has no sentence for after the others", func() {
+				harborFake.failedMembers = []harbor.MemberFailure{{
+					Operation: "archive",
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
+					Err:       goerrors.New(`archiving group "dev-team": unexpected status 500`),
+				}, {
+					Operation: harbor.OperationAdd,
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
+					Err:       goerrors.New(`adding group "auditors": unexpected status 500`),
+				}}
+
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{Name: resourceName})
+				Expect(err).To(MatchError(ContainSubstring(`archiving group "dev-team": unexpected status 500`)))
+
+				fetchResource(workspace, resourceName, "")
+				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
+				Expect(readyCond).NotTo(BeNil())
+				Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
+				Expect(readyCond.Message).To(Equal(
+					`Failed to add these Harbor project members, retrying: group "auditors". ` +
+						`Failed to sync these Harbor project members, retrying: group "dev-team"`))
+			})
+
 			manyNames := func() []string {
 				names := make([]string, 0, 256)
 				for i := range cap(names) {

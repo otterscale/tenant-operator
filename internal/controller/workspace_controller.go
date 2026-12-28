@@ -529,13 +529,13 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 		Message:            "Workspace resources are successfully reconciled",
 		ObservedGeneration: w.Generation,
 	}
-	if message := harborMembersMessage(harborMembers); message != "" {
+	if len(harborMembers.Failed) > 0 || len(harborMembers.MissingUsers) > 0 {
 		readyCondition.Status = metav1.ConditionFalse
 		readyCondition.Reason = "HarborMembersPending"
 		if len(harborMembers.Failed) > 0 {
 			readyCondition.Reason = reasonHarborMembersFailed
 		}
-		readyCondition.Message = message
+		readyCondition.Message = harborMembersMessage(harborMembers)
 	}
 	meta.SetStatusCondition(&newStatus.Conditions, readyCondition)
 
@@ -571,34 +571,42 @@ var harborMemberFailures = []struct {
 	{harbor.OperationRemove, "Failed to remove these Harbor project members, they may still have access, retrying: "},
 	{harbor.OperationReRole, "Failed to change the role of these Harbor project members, they may still have the old role, retrying: "},
 	{harbor.OperationAdd, "Failed to add these Harbor project members, retrying: "},
+	{"", "Failed to sync these Harbor project members, retrying: "},
+}
+
+// failuresByKind returns one list for each entry of harborMemberFailures. The
+// last entry takes every operation that has none of its own.
+func failuresByKind(failed []harbor.MemberFailure) [][]harbor.MemberFailure {
+	byKind := make([][]harbor.MemberFailure, len(harborMemberFailures))
+	for _, f := range failed {
+		kind := 0
+		for kind < len(byKind)-1 && harborMemberFailures[kind].operation != f.Operation {
+			kind++
+		}
+		byKind[kind] = append(byKind[kind], f)
+	}
+	return byKind
 }
 
 func harborMembersError(failed []harbor.MemberFailure) error {
 	errs := make([]error, 0, len(failed))
-	for _, kind := range harborMemberFailures {
-		for _, f := range failed {
-			if f.Operation == kind.operation {
-				errs = append(errs, f.Err)
-			}
-		}
+	for _, f := range slices.Concat(failuresByKind(failed)...) {
+		errs = append(errs, f.Err)
 	}
 	return fmt.Errorf("syncing Harbor project members: %w", errors.Join(errs...))
 }
 
-// harborMembersMessage names the members the sync left out of line, or returns
-// an empty string when there are none.
 func harborMembersMessage(harborMembers harbor.MemberSync) string {
 	var sentences []string
-	for _, kind := range harborMemberFailures {
-		names := make([]string, 0, len(harborMembers.Failed))
-		for _, f := range harborMembers.Failed {
-			if f.Operation == kind.operation {
-				names = append(names, f.Member.String())
-			}
+	for kind, failures := range failuresByKind(harborMembers.Failed) {
+		if len(failures) == 0 {
+			continue
 		}
-		if len(names) > 0 {
-			sentences = append(sentences, kind.message+firstFewNames(names))
+		names := make([]string, 0, len(failures))
+		for _, f := range failures {
+			names = append(names, f.Member.String())
 		}
+		sentences = append(sentences, harborMemberFailures[kind].message+firstFewNames(names))
 	}
 	if len(harborMembers.MissingUsers) > 0 {
 		sentences = append(sentences,
