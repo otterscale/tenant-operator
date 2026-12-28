@@ -31,7 +31,7 @@ Besides individual `members`, a `Workspace` can grant a role to every member of 
 ```yaml
 spec:
   members:
-    - subject: alice@example.com
+    - subject: alice
       role: admin
   groups:
     - subject: dev-team   # the group name as the identity provider issues it

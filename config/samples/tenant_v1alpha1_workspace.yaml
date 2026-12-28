@@ -15,13 +15,13 @@ spec:
   # "admin" role, otherwise the resource is rejected at admission.
   members:
     - role: admin
-      subject: alice@example.com
+      subject: alice
       name: Alice
     - role: edit
-      subject: bob@example.com
+      subject: bob
       name: Bob
     - role: view
-      subject: system:serviceaccount:ci:reporter
+      subject: service-account-ci-reporter
       serviceAccount: true
 
   # Optional. Groups granted access to the workspace, by the group name the

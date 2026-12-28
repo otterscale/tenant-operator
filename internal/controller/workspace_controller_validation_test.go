@@ -19,14 +19,19 @@ package controller
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -73,6 +78,18 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 		Expect(err).NotTo(HaveOccurred())
 		return c
 	}
+
+	Context("Sample", func() {
+		It("should be accepted as it is, with no field the API does not know", func() {
+			manifest, err := os.ReadFile(filepath.Join("..", "..", "config", "samples", "tenant_v1alpha1_workspace.yaml"))
+			Expect(err).NotTo(HaveOccurred())
+			var sample unstructured.Unstructured
+			Expect(yaml.Unmarshal(manifest, &sample.Object)).To(Succeed())
+
+			strict := client.WithFieldValidation(k8sClient, metav1.FieldValidationStrict)
+			Expect(strict.Create(ctx, &sample, client.DryRunAll)).To(Succeed())
+		})
+	})
 
 	Context("Admission Policy - Create Authorization", func() {
 		It("should allow creation when creator is listed as admin", func() {
