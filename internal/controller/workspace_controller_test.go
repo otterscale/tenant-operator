@@ -201,6 +201,16 @@ var _ = Describe("Workspace Controller", func() {
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
 		})
+
+		It("should record a Reconciled event", func() {
+			recorder := events.NewFakeRecorder(10)
+			reconciler.Recorder = recorder
+
+			fullyReconcile()
+
+			Expect(recorder.Events).To(HaveLen(1))
+			Expect(recorder.Events).To(Receive(HavePrefix("Normal Reconciled ")))
+		})
 	})
 
 	Context("Harbor Integration", func() {
@@ -276,7 +286,9 @@ var _ = Describe("Workspace Controller", func() {
 		It("should report pending Harbor members on the Ready condition", func() {
 			harborFake.missingUsers = []string{adminUser}
 
-			fullyReconcile()
+			result, err := reconciler.Reconcile(ctx, reconcile.Request{Name: resourceName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(5 * time.Minute))
 
 			fetchResource(workspace, resourceName, "")
 			readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, "Ready")
@@ -386,6 +398,11 @@ var _ = Describe("Workspace Controller", func() {
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
 			Expect(readyCond.Reason).To(Equal("NamespaceConflict"))
+
+			By("Granting nobody access to a namespace that belongs to someone else")
+			var bindings rbacv1.RoleBindingList
+			Expect(k8sClient.List(ctx, &bindings, client.InNamespace(namespaceName))).To(Succeed())
+			Expect(bindings.Items).To(BeEmpty())
 		})
 	})
 
@@ -560,6 +577,15 @@ var _ = Describe("Workspace Controller", func() {
 			fetchResource(&rb, ws.WorkspaceRoleBindingName(role), namespaceName)
 			return rb.Subjects
 		}
+		roleBindingRefs := func(roles ...tenantv1alpha1.MemberRole) []tenantv1alpha1.ResourceReference {
+			refs := make([]tenantv1alpha1.ResourceReference, 0, len(roles))
+			for _, role := range roles {
+				refs = append(refs, tenantv1alpha1.ResourceReference{
+					Name: ws.WorkspaceRoleBindingName(role), Namespace: namespaceName,
+				})
+			}
+			return refs
+		}
 
 		BeforeEach(func() {
 			workspace = makeWorkspace(resourceName, namespaceName, func(w *tenantv1alpha1.Workspace) {
@@ -586,11 +612,8 @@ var _ = Describe("Workspace Controller", func() {
 			fullyReconcile()
 
 			fetchResource(workspace, resourceName, "")
-			Expect(workspace.Status.RoleBindingRefs).To(ConsistOf(
-				tenantv1alpha1.ResourceReference{Name: ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleAdmin), Namespace: namespaceName},
-				tenantv1alpha1.ResourceReference{Name: ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleEdit), Namespace: namespaceName},
-				tenantv1alpha1.ResourceReference{Name: ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleView), Namespace: namespaceName},
-			))
+			Expect(workspace.Status.RoleBindingRefs).To(Equal(roleBindingRefs(
+				tenantv1alpha1.MemberRoleAdmin, tenantv1alpha1.MemberRoleEdit, tenantv1alpha1.MemberRoleView)))
 
 			By("Removing every group")
 			workspace.Spec.Groups = nil
@@ -605,9 +628,7 @@ var _ = Describe("Workspace Controller", func() {
 			Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(userSubject(adminUser)))
 
 			fetchResource(workspace, resourceName, "")
-			Expect(workspace.Status.RoleBindingRefs).To(ConsistOf(
-				tenantv1alpha1.ResourceReference{Name: ws.WorkspaceRoleBindingName(tenantv1alpha1.MemberRoleAdmin), Namespace: namespaceName},
-			))
+			Expect(workspace.Status.RoleBindingRefs).To(Equal(roleBindingRefs(tenantv1alpha1.MemberRoleAdmin)))
 		})
 
 		Context("without a group list", func() {
@@ -708,10 +729,15 @@ var _ = Describe("Workspace Controller", func() {
 			})
 
 			It("should reconcile past a group Harbor rejects, name it on Ready, and recover on retry", func() {
+				fetchResource(workspace, resourceName, "")
+				workspace.Spec.NetworkIsolation.Enabled = true
+				Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
+
 				rejected := harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper}
 				harborFake.failedMembers = []harbor.MemberFailure{{
-					Member: rejected,
-					Err:    goerrors.New(`adding group "dev-team": adding project member: unexpected status 500`),
+					Operation: harbor.OperationAdd,
+					Member:    rejected,
+					Err:       goerrors.New(`adding group "dev-team": adding project member: unexpected status 500`),
 				}}
 
 				nsName := types.NamespacedName{Name: resourceName}
@@ -721,6 +747,11 @@ var _ = Describe("Workspace Controller", func() {
 				By("Still binding the groups in the cluster")
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
 					groupSubject("oidc:dev-team")))
+
+				By("Still creating what is synced after the Harbor members")
+				fetchResource(&corev1.Secret{}, ws.ImagePullSecretName, namespaceName)
+				fetchResource(&corev1.ServiceAccount{}, ws.ServiceAccountName, namespaceName)
+				fetchResource(&networkingv1.NetworkPolicy{}, ws.NetworkPolicyName, namespaceName)
 
 				fetchResource(workspace, resourceName, "")
 				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
@@ -747,12 +778,17 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(err).To(HaveOccurred(), "the failure goes back to controller-runtime for a retry")
 			}
 
-			It("should record one Warning carrying the failure, and no Reconciled event", func() {
+			It("should record one Warning carrying every failure, and no Reconciled event", func() {
 				recorder := events.NewFakeRecorder(10)
 				reconciler.Recorder = recorder
 				harborFake.failedMembers = []harbor.MemberFailure{{
-					Member: harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
-					Err:    goerrors.New(`adding group "dev-team": adding project member: unexpected status 500`),
+					Operation: harbor.OperationAdd,
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
+					Err:       goerrors.New(`adding group "dev-team": adding project member: unexpected status 500`),
+				}, {
+					Operation: harbor.OperationReRole,
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
+					Err:       goerrors.New(`updating group "auditors": updating project member role: unexpected status 403`),
 				}}
 
 				reconcileExpectingFailure()
@@ -762,6 +798,7 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(recorder.Events).To(Receive(&note))
 				Expect(note).To(HavePrefix("Warning HarborMembersFailed "))
 				Expect(note).To(ContainSubstring(`adding group "dev-team": adding project member: unexpected status 500`))
+				Expect(note).To(ContainSubstring(`updating group "auditors": updating project member role: unexpected status 403`))
 			})
 
 			It("should say that a member whose removal failed still has access", func() {

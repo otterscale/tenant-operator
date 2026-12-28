@@ -690,22 +690,71 @@ func TestReconcileProjectMembers_FailureNamesItsOperation(t *testing.T) {
 		t.Fatalf("a failed member should not fail the sync, got: %v", err)
 	}
 
-	type failed struct {
-		Operation MemberOperation
-		Member    ProjectMember
-	}
-	want := []failed{
-		{OperationAdd, ProjectMember{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper}},
-		{OperationReRole, ProjectMember{Kind: MemberGroup, Name: "ops", RoleID: RoleDeveloper}},
-		{OperationRemove, ProjectMember{Kind: MemberUser, Name: "left-the-team", RoleID: RoleDeveloper}},
-	}
-	got := make([]failed, 0, len(result.Failed))
-	for _, f := range result.Failed {
-		got = append(got, failed{f.Operation, f.Member})
+	assertFailures(t, result,
+		failedMember{OperationAdd, ProjectMember{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper}},
+		failedMember{OperationReRole, ProjectMember{Kind: MemberGroup, Name: "ops", RoleID: RoleDeveloper}},
+		failedMember{OperationRemove, ProjectMember{Kind: MemberUser, Name: "left-the-team", RoleID: RoleDeveloper}},
+	)
+}
+
+type failedMember struct {
+	Operation MemberOperation
+	Member    ProjectMember
+}
+
+// assertFailures expects exactly these failures, in this order, each with an
+// error that names its member.
+func assertFailures(t *testing.T, sync MemberSync, want ...failedMember) {
+	t.Helper()
+	got := make([]failedMember, 0, len(sync.Failed))
+	for _, f := range sync.Failed {
+		got = append(got, failedMember{f.Operation, f.Member})
+		if !strings.Contains(f.Err.Error(), f.Member.String()) {
+			t.Errorf("error = %q, want it to name %s", f.Err, f.Member)
+		}
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Failed = %+v, want %+v", got, want)
 	}
+}
+
+func TestReconcileProjectMembers_FailedRemovalsKeepOneOrder(t *testing.T) {
+	existing := make([]existingMember, 0, 20)
+	want := make([]failedMember, 0, cap(existing))
+	for i := range cap(existing) {
+		name := fmt.Sprintf("left-%02d", i)
+		existing = append(existing, existingMember{ID: i + 1, Kind: MemberUser, Name: name, RoleID: RoleGuest})
+		want = append(want, failedMember{OperationRemove, ProjectMember{Kind: MemberUser, Name: name, RoleID: RoleGuest}})
+	}
+	srv := httptest.NewServer(harborMemberRequestsFailing(newFakeHarborMembers(t, existing...), func(r *http.Request) bool {
+		return r.Method == http.MethodDelete
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "admin", "password")
+	result, err := c.ReconcileProjectMembers(context.Background(), "test-project", nil)
+	if err != nil {
+		t.Fatalf("a failed member should not fail the sync, got: %v", err)
+	}
+	assertFailures(t, result, want...)
+}
+
+func TestReconcileProjectMembers_FailedUserAddIsNotAMissingUser(t *testing.T) {
+	srv := httptest.NewServer(harborMemberRequestsFailing(newFakeHarborMembers(t), func(r *http.Request) bool {
+		return r.Method == http.MethodPost
+	}))
+	defer srv.Close()
+
+	bob := ProjectMember{Kind: MemberUser, Name: "bob", RoleID: RoleDeveloper}
+	c := NewClient(srv.URL, "admin", "password")
+	result, err := c.ReconcileProjectMembers(context.Background(), "test-project", []ProjectMember{bob})
+	if err != nil {
+		t.Fatalf("a failed member should not fail the sync, got: %v", err)
+	}
+	if len(result.MissingUsers) != 0 {
+		t.Errorf("MissingUsers = %v, want none: Harbor did not say the user is unknown", result.MissingUsers)
+	}
+	assertFailures(t, result, failedMember{OperationAdd, bob})
 }
 
 func TestReconcileProjectMembers_ListFailureIsAnError(t *testing.T) {
@@ -724,6 +773,28 @@ func TestReconcileProjectMembers_ListFailureIsAnError(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("a failed member list should be an error")
+	}
+}
+
+func TestReconcileProjectMembers_LaterPageFailureIsAnErrorAndChangesNothing(t *testing.T) {
+	fake := newFakeHarborMembers(t, fakeHarborMemberUsers(150, RoleDeveloper)...)
+	srv := httptest.NewServer(harborMemberRequestsFailing(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("sent %s %s although the member list is incomplete", r.Method, r.URL)
+		}
+		fake.ServeHTTP(w, r)
+	}), func(r *http.Request) bool {
+		return r.Method == http.MethodGet && r.URL.Query().Get("page") == "2"
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "admin", "password")
+	_, err := c.ReconcileProjectMembers(context.Background(), "test-project", []ProjectMember{
+		{Kind: MemberUser, Name: "user-001", RoleID: RoleDeveloper},
+		{Kind: MemberUser, Name: "user-150", RoleID: RoleGuest},
+	})
+	if err == nil {
+		t.Fatal("a member list that fails on its second page should be an error")
 	}
 }
 

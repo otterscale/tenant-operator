@@ -439,6 +439,30 @@ var _ = Describe("Workspace Validator group prefix", func() {
 		Expect(err).NotTo(HaveOccurred())
 	})
 
+	It("should admit a subject that has the prefix elsewhere than at its start", func() {
+		validator := newValidator(newGroupPrefixClient(nil, nil))
+		ws.Spec.Groups[1].Subject = "team-oidc:auditors"
+
+		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("should let a workspace that already lists a subject with the prefix be corrected", func() {
+		validator := newValidator(newGroupPrefixClient(nil, nil))
+		newWs := ws.DeepCopy()
+		newWs.Spec.Groups[1].Subject = "auditors"
+
+		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(root), ws, newWs)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("should let a workspace that lists a subject with the prefix be deleted", func() {
+		validator := newValidator(newGroupPrefixClient(nil, nil))
+
+		_, err := validator.ValidateDelete(newGroupAdminAdmissionContext(root), ws)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
 	It("should check against the prefix the operator config sets", func() {
 		validator := newValidator(newGroupPrefixClient(map[string]string{workspace.GroupPrefixKey: "corp-sso:"}, nil))
 
