@@ -18,15 +18,19 @@ package v1alpha1
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
+	"net/http"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -352,6 +356,109 @@ var _ = Describe("Workspace Validator group admins", func() {
 	It("should deny a member of an edit group deleting the workspace", func() {
 		_, err := validator.ValidateDelete(newGroupAdminAdmissionContext(dave), oldWs)
 		Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+	})
+})
+
+// These go through the admission handler, as it picks the part of an error that
+// the caller gets to see.
+var _ = Describe("Workspace Validator failed checks", func() {
+	const (
+		configFailure = "failed to check workspace group roles: key GroupPrefix of ConfigMap " +
+			`otterscale-system/tenant-operator-config is "oidc: "`
+		reviewFailure = "failed to check cluster-wide access: subjectaccessreviews.authorization.k8s.io is forbidden"
+	)
+
+	var (
+		validator *WorkspaceCustomValidator
+		reviewErr error
+		ws        *tenantv1alpha1.Workspace
+	)
+
+	answer := func(operation admissionv1.Operation) *metav1.Status {
+		s := runtime.NewScheme()
+		Expect(tenantv1alpha1.AddToScheme(s)).To(Succeed())
+		raw, err := json.Marshal(ws)
+		Expect(err).NotTo(HaveOccurred())
+
+		req := admission.Request{
+			Operation: operation,
+			UserInfo:  authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-team"}},
+		}
+		if operation != admissionv1.Delete {
+			req.Object.Raw = raw
+		}
+		if operation != admissionv1.Create {
+			req.OldObject.Raw = raw
+		}
+		resp := admission.WithValidator(s, validator).Handler.Handle(context.Background(), req)
+		Expect(resp.Allowed).To(BeFalse())
+		return resp.Result
+	}
+
+	BeforeEach(func() {
+		reviewErr = apierrors.NewForbidden(
+			authorizationv1.Resource("subjectaccessreviews"), "", errors.New("the operator may not create them"))
+		config := newGroupPrefixClient(map[string]string{workspace.GroupPrefixKey: "oidc: "}, nil)
+		validator = &WorkspaceCustomValidator{
+			Reader: newGroupPrefixReader(),
+			Client: interceptor.NewClient(config.(client.WithWatch), interceptor.Funcs{
+				Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+					return reviewErr
+				},
+			}),
+		}
+		ws = &tenantv1alpha1.Workspace{
+			Name: "test-workspace",
+			Spec: tenantv1alpha1.WorkspaceSpec{
+				Namespace: "test-ns",
+				Members: []tenantv1alpha1.WorkspaceMember{
+					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
+				},
+				Groups: []tenantv1alpha1.WorkspaceGroup{
+					{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleAdmin},
+				},
+			},
+		}
+	})
+
+	DescribeTable("should show the caller both checks when both fail",
+		func(operation admissionv1.Operation) {
+			result := answer(operation)
+			Expect(result.Message).To(And(ContainSubstring(configFailure), ContainSubstring(reviewFailure)))
+			Expect(result.Code).To(BeEquivalentTo(http.StatusInternalServerError))
+		},
+		Entry("on update", admissionv1.Update),
+		Entry("on delete", admissionv1.Delete),
+	)
+
+	DescribeTable("should say which check failed when only the cluster-wide one does",
+		func(operation admissionv1.Operation) {
+			ws.Spec.Groups = nil
+
+			result := answer(operation)
+			Expect(result.Message).To(ContainSubstring(reviewFailure))
+			Expect(result.Code).To(BeEquivalentTo(http.StatusInternalServerError))
+		},
+		Entry("on create", admissionv1.Create),
+		Entry("on update", admissionv1.Update),
+		Entry("on delete", admissionv1.Delete),
+	)
+
+	It("should show the failed group check when the cluster-wide one finds no access", func() {
+		reviewErr = nil
+
+		result := answer(admissionv1.Delete)
+		Expect(result.Message).To(ContainSubstring(configFailure))
+		Expect(result.Code).To(BeEquivalentTo(http.StatusInternalServerError))
+	})
+
+	It("should answer 403 when the checks are made and find no access", func() {
+		reviewErr = nil
+		ws.Spec.Groups = nil
+
+		result := answer(admissionv1.Delete)
+		Expect(result.Message).To(ContainSubstring("only users with the 'admin' role"))
+		Expect(result.Code).To(BeEquivalentTo(http.StatusForbidden))
 	})
 })
 

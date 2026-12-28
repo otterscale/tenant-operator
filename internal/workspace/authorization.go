@@ -25,6 +25,7 @@ import (
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/validate/content"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -52,7 +53,7 @@ func AuthorizeCreation(ctx context.Context, c client.Client, userInfo authentica
 
 	ok, err := hasClusterWideAccess(ctx, c, userInfo)
 	if err != nil {
-		return fmt.Errorf("failed to check cluster-wide access: %w", err)
+		return failedCheck(err)
 	}
 	if ok {
 		return nil
@@ -92,17 +93,22 @@ func AuthorizeModification(ctx context.Context, c client.Client, userInfo authen
 	}
 
 	ok, err := hasClusterWideAccess(ctx, c, userInfo)
-	if err != nil {
-		return errors.Join(groupErr, fmt.Errorf("failed to check cluster-wide access: %w", err))
-	}
 	if ok {
 		return nil
 	}
 
-	if groupErr != nil {
-		return groupErr
+	if err := errors.Join(groupErr, err); err != nil {
+		return failedCheck(err)
 	}
 	return fmt.Errorf("only users with the 'admin' role defined in this workspace, as a member or through a group, can modify or delete it")
+}
+
+// failedCheck reports checks that could not be made, as the server's failure
+// and not as a refusal. The admission handler answers with the first Kubernetes
+// API error inside an error and drops the text around it, so the whole text
+// goes into one such error.
+func failedCheck(err error) error {
+	return apierrors.NewInternalError(err)
 }
 
 // hasClusterWideAccess reports whether the cluster authorizer grants the user
@@ -134,7 +140,7 @@ func hasClusterWideAccess(ctx context.Context, c client.Client, userInfo authent
 		},
 	}
 	if err := c.Create(ctx, review); err != nil {
-		return false, err
+		return false, fmt.Errorf("failed to check cluster-wide access: %w", err)
 	}
 	return review.Status.Allowed, nil
 }
