@@ -18,6 +18,7 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -85,17 +86,20 @@ func AuthorizeModification(ctx context.Context, c client.Client, userInfo authen
 	if groupAdmin {
 		return nil
 	}
+	if groupErr != nil {
+		groupErr = fmt.Errorf("failed to check workspace group roles: %w", groupErr)
+	}
 
 	ok, err := hasClusterWideAccess(ctx, c, userInfo)
 	if err != nil {
-		return fmt.Errorf("failed to check cluster-wide access: %w", err)
+		return errors.Join(groupErr, fmt.Errorf("failed to check cluster-wide access: %w", err))
 	}
 	if ok {
 		return nil
 	}
 
 	if groupErr != nil {
-		return fmt.Errorf("failed to check workspace group roles: %w", groupErr)
+		return groupErr
 	}
 	return fmt.Errorf("only users with the 'admin' role defined in this workspace, as a member or through a group, can modify or delete it")
 }

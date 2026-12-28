@@ -301,6 +301,22 @@ var _ = Describe("AuthorizeModification", func() {
 				Expect(err).To(MatchError(ContainSubstring("connection refused")))
 			})
 
+			It("should report the read error next to a failed cluster-wide access check", func() {
+				c = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+					Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+						return fmt.Errorf("the authorizer is away")
+					},
+				})
+
+				err := workspace.AuthorizeModification(ctx, c,
+					authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, ws)
+				Expect(err).To(MatchError(And(
+					ContainSubstring("failed to check workspace group roles: reading operator ConfigMap"),
+					ContainSubstring("connection refused"),
+					ContainSubstring("failed to check cluster-wide access: the authorizer is away"),
+				)))
+			})
+
 			It("should still allow a user granted cluster-wide access", func() {
 				Expect(workspace.AuthorizeModification(ctx, c,
 					authenticationv1.UserInfo{Username: "super-admin"}, ws)).To(Succeed())
