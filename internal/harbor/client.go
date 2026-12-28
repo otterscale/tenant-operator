@@ -371,8 +371,7 @@ func (c *httpClient) updateProjectMember(ctx context.Context, basePath string, m
 	return nil
 }
 
-// deleteProjectMember removes a member from the Harbor project. A member that
-// is already gone is not an error.
+// deleteProjectMember removes a member from the Harbor project.
 func (c *httpClient) deleteProjectMember(ctx context.Context, basePath string, memberID int) error {
 	path := fmt.Sprintf("%s/%d", basePath, memberID)
 	resp, err := c.do(ctx, http.MethodDelete, path, nil)
