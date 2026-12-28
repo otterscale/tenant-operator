@@ -60,8 +60,9 @@ type Client interface {
 	// A member that cannot be brought in line does not abort the rest of the
 	// loop: users Harbor does not have yet (404 on add) come back in
 	// MissingUsers, and members whose add, re-role or removal failed in Failed,
-	// both for a later retry. An error means the membership could not be read,
-	// so nothing was synced.
+	// both for a later retry. The first request without an answer does end it:
+	// the members still to be changed come back in Failed with that error. An
+	// error means the membership could not be read, so nothing was synced.
 	ReconcileProjectMembers(ctx context.Context, projectName string, desired []ProjectMember) (MemberSync, error)
 
 	// EnsureRobot ensures the project's robot account exists.
@@ -199,18 +200,37 @@ func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName st
 		result.Failed = append(result.Failed, MemberFailure{Operation: operation, Member: member, Err: err})
 	}
 
+	// While Harbor hangs, every request waits for its own timeout, so none is
+	// sent after the first one without an answer.
+	var unanswered error
+	send := func(request func() error) error {
+		if unanswered != nil {
+			return fmt.Errorf("not sent, an earlier request got no answer: %w", unanswered)
+		}
+		err := request()
+		// http.Client returns a *url.Error only when it has no response to return.
+		if _, ok := errors.AsType[*url.Error](err); ok {
+			unanswered = err
+		}
+		return err
+	}
+
 	for _, d := range desired {
 		key := memberKey{d.Kind, d.Name}
 		if cur, ok := existingByKey[key]; ok {
 			delete(existingByKey, key)
 			if cur.RoleID != d.RoleID {
-				if err := c.updateProjectMember(ctx, basePath, cur.ID, d.RoleID); err != nil {
+				if err := send(func() error {
+					return c.updateProjectMember(ctx, basePath, cur.ID, d.RoleID)
+				}); err != nil {
 					fail(OperationReRole, d, fmt.Errorf("updating %s: %w", d, err))
 				}
 			}
 			continue
 		}
-		if err := c.addProjectMember(ctx, basePath, d); err != nil {
+		if err := send(func() error {
+			return c.addProjectMember(ctx, basePath, d)
+		}); err != nil {
 			if errors.Is(err, ErrUserNotFound) {
 				result.MissingUsers = append(result.MissingUsers, d.Name)
 				continue
@@ -224,7 +244,9 @@ func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName st
 	})
 	for _, cur := range unwanted {
 		member := ProjectMember{Kind: cur.Kind, Name: cur.Name, RoleID: cur.RoleID}
-		if err := c.deleteProjectMember(ctx, basePath, cur.ID); err != nil {
+		if err := send(func() error {
+			return c.deleteProjectMember(ctx, basePath, cur.ID)
+		}); err != nil {
 			fail(OperationRemove, member, fmt.Errorf("removing %s: %w", member, err))
 		}
 	}

@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,7 +29,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -755,6 +758,66 @@ func TestReconcileProjectMembers_FailedUserAddIsNotAMissingUser(t *testing.T) {
 		t.Errorf("MissingUsers = %v, want none: Harbor did not say the user is unknown", result.MissingUsers)
 	}
 	assertFailures(t, result, failedMember{OperationAdd, bob})
+}
+
+func TestReconcileProjectMembers_StopsAtTheFirstRequestWithoutAnAnswer(t *testing.T) {
+	tests := map[string]func(r *http.Request, cancel context.CancelFunc){
+		"timeout":           func(r *http.Request, _ context.CancelFunc) { <-r.Context().Done() },
+		"connection closed": func(*http.Request, context.CancelFunc) { panic(http.ErrAbortHandler) },
+		"context cancelled": func(r *http.Request, cancel context.CancelFunc) { cancel(); <-r.Context().Done() },
+	}
+	for name, leaveUnanswered := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			fake := newFakeHarborMembers(t,
+				existingMember{ID: 1, Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin},
+				existingMember{ID: 2, Kind: MemberGroup, Name: "ops", RoleID: RoleGuest},
+				existingMember{ID: 3, Kind: MemberUser, Name: "left", RoleID: RoleGuest},
+			)
+			var writes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					fake.ServeHTTP(w, r)
+					return
+				}
+				writes.Add(1)
+				// The server notices a client that gave up only once the body is read.
+				_, _ = io.Copy(io.Discard, r.Body)
+				leaveUnanswered(r, cancel)
+			}))
+			defer srv.Close()
+
+			alice := ProjectMember{Kind: MemberUser, Name: "alice", RoleID: RoleProjectAdmin}
+			devTeam := ProjectMember{Kind: MemberGroup, Name: "dev-team", RoleID: RoleDeveloper}
+			ops := ProjectMember{Kind: MemberGroup, Name: "ops", RoleID: RoleDeveloper}
+			bob := ProjectMember{Kind: MemberUser, Name: "bob", RoleID: RoleDeveloper}
+			c := NewClient(srv.URL, "admin", "password").(*httpClient)
+			c.httpClient.Timeout = 2 * time.Second
+			result, err := c.ReconcileProjectMembers(ctx, "test-project", []ProjectMember{alice, devTeam, ops, bob})
+			if err != nil {
+				t.Fatalf("the members already read should come back without an error, got: %v", err)
+			}
+
+			if got := writes.Load(); got != 1 {
+				t.Errorf("sent %d write requests, want 1: each one more may wait for its own timeout", got)
+			}
+			assertFailures(t, result,
+				failedMember{OperationAdd, devTeam},
+				failedMember{OperationReRole, ops},
+				failedMember{OperationAdd, bob},
+				failedMember{OperationRemove, ProjectMember{Kind: MemberUser, Name: "left", RoleID: RoleGuest}},
+			)
+			unanswered := errors.Unwrap(result.Failed[0].Err)
+			for _, f := range result.Failed {
+				if !errors.Is(f.Err, unanswered) {
+					t.Errorf("error = %q, want the reason %q in it", f.Err, unanswered)
+				}
+			}
+		})
+	}
 }
 
 func TestReconcileProjectMembers_ListFailureIsAnError(t *testing.T) {
