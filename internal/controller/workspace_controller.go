@@ -563,13 +563,13 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 
 // harborMemberFailures lists the kinds of failure in the order they are
 // reported. An event note is cut at maxEventNoteBytes, so failed removals come
-// first: those members still have access they should have lost.
+// first: those members may still have access they should have lost.
 var harborMemberFailures = []struct {
 	operation harbor.MemberOperation
 	message   string
 }{
-	{harbor.OperationRemove, "Failed to remove these Harbor project members, they still have access, retrying: "},
-	{harbor.OperationReRole, "Failed to change the role of these Harbor project members, they still have the old role, retrying: "},
+	{harbor.OperationRemove, "Failed to remove these Harbor project members, they may still have access, retrying: "},
+	{harbor.OperationReRole, "Failed to change the role of these Harbor project members, they may still have the old role, retrying: "},
 	{harbor.OperationAdd, "Failed to add these Harbor project members, retrying: "},
 }
 

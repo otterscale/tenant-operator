@@ -845,8 +845,8 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(readyCond).NotTo(BeNil())
 				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
 				Expect(readyCond.Message).To(Equal(
-					`Failed to remove these Harbor project members, they still have access, retrying: user "left-the-team". ` +
-						`Failed to change the role of these Harbor project members, they still have the old role, retrying: group "auditors". ` +
+					`Failed to remove these Harbor project members, they may still have access, retrying: user "left-the-team". ` +
+						`Failed to change the role of these Harbor project members, they may still have the old role, retrying: group "auditors". ` +
 						`Failed to add these Harbor project members, retrying: group "dev-team". ` +
 						`Waiting for Harbor users to be provisioned: admin-user`))
 			})
@@ -885,9 +885,9 @@ var _ = Describe("Workspace Controller", func() {
 				Entry("adding", harbor.OperationAdd,
 					"Failed to add these Harbor project members, retrying: "),
 				Entry("changing the role", harbor.OperationReRole,
-					"Failed to change the role of these Harbor project members, they still have the old role, retrying: "),
+					"Failed to change the role of these Harbor project members, they may still have the old role, retrying: "),
 				Entry("removing", harbor.OperationRemove,
-					"Failed to remove these Harbor project members, they still have access, retrying: "),
+					"Failed to remove these Harbor project members, they may still have access, retrying: "),
 			)
 
 			It("should name only the first few of many users Harbor does not know yet", func() {
@@ -928,7 +928,7 @@ var _ = Describe("Workspace Controller", func() {
 			})
 
 			Context("and a later step fails too", func() {
-				const stillHasAccess = `Failed to remove these Harbor project members, they still have access, retrying: group "ex-team"`
+				const mayStillHaveAccess = `Failed to remove these Harbor project members, they may still have access, retrying: group "ex-team"`
 
 				BeforeEach(func() {
 					harborFake.failedMembers = []harbor.MemberFailure{{
@@ -949,12 +949,9 @@ var _ = Describe("Workspace Controller", func() {
 					Expect(readyCond).NotTo(BeNil())
 					Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
 					Expect(readyCond.Reason).To(Equal("ReconcileError"))
-					Expect(readyCond.Message).To(And(ContainSubstring(laterError), ContainSubstring(stillHasAccess)))
-					Expect(recorder.Events).To(Receive(And(
-						HavePrefix("Warning ReconcileError "),
-						ContainSubstring(laterError),
-						ContainSubstring(stillHasAccess),
-					)))
+					Expect(readyCond.Message).To(HaveSuffix(laterError + ". " + mayStillHaveAccess))
+					Expect(recorder.Events).To(HaveLen(1), "one Warning carries both")
+					Expect(recorder.Events).To(Receive(Equal("Warning ReconcileError " + readyCond.Message)))
 				}
 
 				It("should report both when the robot account cannot be ensured", func() {
