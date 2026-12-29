@@ -320,9 +320,7 @@ var _ = Describe("AuthorizeModification", func() {
 		})
 	})
 
-	// The authorizer is the only source of truth now, so a caller it denies is
-	// denied however the cluster's RBAC happens to be shaped.
-	Context("authorizer failures", func() {
+	Context("without cluster-wide access", func() {
 		It("should deny a user the authorizer does not grant cluster-wide access", func() {
 			err := workspace.AuthorizeModification(context.Background(), newFakeClient([]string{"someone-else"}),
 				authenticationv1.UserInfo{Username: "tricky-user"}, newWorkspace(nil))

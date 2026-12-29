@@ -389,7 +389,7 @@ var _ = Describe("Workspace Validator cluster-wide access check", func() {
 		ws        *tenantv1alpha1.Workspace
 	)
 
-	answer := func(operation admissionv1.Operation, groups ...string) admission.Response {
+	answer := func(operation admissionv1.Operation, user string, groups ...string) admission.Response {
 		s := runtime.NewScheme()
 		Expect(corev1.AddToScheme(s)).To(Succeed())
 		Expect(tenantv1alpha1.AddToScheme(s)).To(Succeed())
@@ -398,7 +398,7 @@ var _ = Describe("Workspace Validator cluster-wide access check", func() {
 
 		req := admission.Request{
 			Operation: operation,
-			UserInfo:  authenticationv1.UserInfo{Username: "dave", Groups: groups},
+			UserInfo:  authenticationv1.UserInfo{Username: user, Groups: groups},
 		}
 		if operation != admissionv1.Delete {
 			req.Object.Raw = raw
@@ -434,11 +434,13 @@ var _ = Describe("Workspace Validator cluster-wide access check", func() {
 
 	DescribeTable("should refuse with a server error that says the check failed",
 		func(operation admissionv1.Operation) {
-			resp := answer(operation)
-			Expect(resp.Allowed).To(BeFalse())
-			Expect(resp.Result.Code).To(BeEquivalentTo(http.StatusInternalServerError))
-			Expect(resp.Result.Message).To(ContainSubstring(
-				"failed to check cluster-wide access: subjectaccessreviews.authorization.k8s.io is forbidden"))
+			for _, reviewErr = range []error{reviewErr, context.DeadlineExceeded} {
+				resp := answer(operation, "dave")
+				Expect(resp.Allowed).To(BeFalse())
+				Expect(resp.Result.Code).To(BeEquivalentTo(http.StatusInternalServerError))
+				Expect(resp.Result.Message).To(ContainSubstring(
+					"failed to check cluster-wide access: " + reviewErr.Error()))
+			}
 		},
 		Entry("on create", admissionv1.Create),
 		Entry("on update", admissionv1.Update),
@@ -449,7 +451,7 @@ var _ = Describe("Workspace Validator cluster-wide access check", func() {
 		func(operation admissionv1.Operation, message string) {
 			reviewErr = nil
 
-			resp := answer(operation)
+			resp := answer(operation, "dave")
 			Expect(resp.Allowed).To(BeFalse())
 			Expect(resp.Result.Code).To(BeEquivalentTo(http.StatusForbidden))
 			Expect(resp.Result.Message).To(ContainSubstring(message))
@@ -459,11 +461,17 @@ var _ = Describe("Workspace Validator cluster-wide access check", func() {
 		Entry("on delete", admissionv1.Delete, "only users with the 'admin' role"),
 	)
 
-	DescribeTable("should not need the check for a member of an admin group",
-		func(operation admissionv1.Operation) {
-			Expect(answer(operation, adminGroupID).Allowed).To(BeTrue())
+	DescribeTable("should not need the check for a caller whose access is known without it",
+		func(operation admissionv1.Operation, user string, groups ...string) {
+			Expect(answer(operation, user, groups...).Allowed).To(BeTrue())
 		},
-		Entry("on update", admissionv1.Update),
-		Entry("on delete", admissionv1.Delete),
+		Entry("an admin member on create", admissionv1.Create, "alice"),
+		Entry("an admin member on update", admissionv1.Update, "alice"),
+		Entry("an admin member on delete", admissionv1.Delete, "alice"),
+		Entry("a member of an admin group on update", admissionv1.Update, "dave", adminGroupID),
+		Entry("a member of an admin group on delete", admissionv1.Delete, "dave", adminGroupID),
+		Entry("a privileged group on create", admissionv1.Create, "root", "system:masters"),
+		Entry("a privileged group on update", admissionv1.Update, "root", "system:masters"),
+		Entry("a privileged group on delete", admissionv1.Delete, "root", "system:masters"),
 	)
 })
