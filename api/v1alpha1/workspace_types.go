@@ -79,6 +79,9 @@ type WorkspaceGroup struct {
 	// in its error what to enter. A rule needs a MaxLength here and a MaxItems on
 	// Groups to stay within the API server's cost limit. 255 is Keycloak's limit
 	// on a group name, so a name entered by mistake gets the rule's error too.
+	//
+	// Nothing else checks the format, and the API server does not check a stored
+	// subject again: one that got in without the rule would be bound as it is.
 
 	// Subject is the id Keycloak gave the group, a lowercase UUID. It is used
 	// directly as the Kubernetes RBAC Subject and as the name of the group member

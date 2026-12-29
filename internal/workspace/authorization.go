@@ -23,6 +23,7 @@ import (
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/validate/content"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -50,7 +51,7 @@ func AuthorizeCreation(ctx context.Context, c client.Client, userInfo authentica
 
 	ok, err := hasClusterWideAccess(ctx, c, userInfo)
 	if err != nil {
-		return fmt.Errorf("failed to check cluster-wide access: %w", err)
+		return err
 	}
 	if ok {
 		return nil
@@ -87,7 +88,7 @@ func AuthorizeModification(ctx context.Context, c client.Client, userInfo authen
 
 	ok, err := hasClusterWideAccess(ctx, c, userInfo)
 	if err != nil {
-		return fmt.Errorf("failed to check cluster-wide access: %w", err)
+		return err
 	}
 	if ok {
 		return nil
@@ -125,7 +126,9 @@ func hasClusterWideAccess(ctx context.Context, c client.Client, userInfo authent
 		},
 	}
 	if err := c.Create(ctx, review); err != nil {
-		return false, err
+		// The admission handler answers with the first Kubernetes API error inside
+		// an error and drops the text around it, so the whole text goes into one.
+		return false, apierrors.NewInternalError(fmt.Errorf("failed to check cluster-wide access: %w", err))
 	}
 	return review.Status.Allowed, nil
 }

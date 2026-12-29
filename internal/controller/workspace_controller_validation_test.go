@@ -498,6 +498,8 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 			Entry("a group path", "/dev-team"),
 			Entry("the longest name Keycloak accepts", strings.Repeat("g", 255)),
 			Entry("an uppercase id", strings.ToUpper(editGroupID)),
+			Entry("an id with its last digit missing", editGroupID[:35]),
+			Entry("an id with a letter that is no hex digit", "g"+editGroupID[1:]),
 			Entry("an id without hyphens", strings.ReplaceAll(editGroupID, "-", "")),
 			Entry("an id with more after it", editGroupID+"0"),
 			Entry("an id with more before it", "0"+editGroupID),

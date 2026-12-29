@@ -18,10 +18,14 @@ package v1alpha1
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"maps"
+	"net/http"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -114,6 +118,21 @@ var _ = Describe("Workspace Webhook", func() {
 
 			Expect(obj.Labels).To(HaveKeyWithValue(workspace.UserLabelPrefix+"admin-user", "true"))
 			Expect(obj.Labels).To(HaveKeyWithValue(workspace.UserLabelPrefix+"view-user", "true"))
+		})
+
+		It("should not mirror group subjects", func() {
+			const groupID = "3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c"
+			obj.Spec.Members = []tenantv1alpha1.WorkspaceMember{
+				{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "admin-user"},
+			}
+			obj.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+				{Role: tenantv1alpha1.MemberRoleEdit, Subject: groupID},
+			}
+
+			Expect(defaulter.Default(context.Background(), obj)).To(Succeed())
+
+			Expect(obj.Labels).To(HaveKeyWithValue(workspace.UserLabelPrefix+"admin-user", "true"))
+			Expect(obj.Labels).NotTo(HaveKey(workspace.UserLabelPrefix + groupID))
 		})
 
 		It("should remove stale user labels when members are removed", func() {
@@ -358,4 +377,93 @@ var _ = Describe("Workspace Validator group admins", func() {
 		_, err := validator.ValidateDelete(newGroupAdminAdmissionContext(dave), oldWs)
 		Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
 	})
+})
+
+// These go through the admission handler, as it picks the part of an error that
+// the caller gets to see.
+var _ = Describe("Workspace Validator cluster-wide access check", func() {
+	const adminGroupID = "9d1c7f52-3b0e-4a86-8f27-6e5d4c3b2a19"
+
+	var (
+		reviewErr error
+		ws        *tenantv1alpha1.Workspace
+	)
+
+	answer := func(operation admissionv1.Operation, groups ...string) admission.Response {
+		s := runtime.NewScheme()
+		Expect(corev1.AddToScheme(s)).To(Succeed())
+		Expect(tenantv1alpha1.AddToScheme(s)).To(Succeed())
+		raw, err := json.Marshal(ws)
+		Expect(err).NotTo(HaveOccurred())
+
+		req := admission.Request{
+			Operation: operation,
+			UserInfo:  authenticationv1.UserInfo{Username: "dave", Groups: groups},
+		}
+		if operation != admissionv1.Delete {
+			req.Object.Raw = raw
+		}
+		if operation != admissionv1.Create {
+			req.OldObject.Raw = raw
+		}
+		c := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+				return reviewErr
+			},
+		}).Build()
+		return admission.WithValidator(s, &WorkspaceCustomValidator{Reader: c, Client: c}).
+			Handler.Handle(context.Background(), req)
+	}
+
+	BeforeEach(func() {
+		reviewErr = apierrors.NewForbidden(
+			authorizationv1.Resource("subjectaccessreviews"), "", errors.New("the operator may not create them"))
+		ws = &tenantv1alpha1.Workspace{
+			Name: "test-workspace",
+			Spec: tenantv1alpha1.WorkspaceSpec{
+				Namespace: "test-ns",
+				Members: []tenantv1alpha1.WorkspaceMember{
+					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
+				},
+				Groups: []tenantv1alpha1.WorkspaceGroup{
+					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: adminGroupID},
+				},
+			},
+		}
+	})
+
+	DescribeTable("should refuse with a server error that says the check failed",
+		func(operation admissionv1.Operation) {
+			resp := answer(operation)
+			Expect(resp.Allowed).To(BeFalse())
+			Expect(resp.Result.Code).To(BeEquivalentTo(http.StatusInternalServerError))
+			Expect(resp.Result.Message).To(ContainSubstring(
+				"failed to check cluster-wide access: subjectaccessreviews.authorization.k8s.io is forbidden"))
+		},
+		Entry("on create", admissionv1.Create),
+		Entry("on update", admissionv1.Update),
+		Entry("on delete", admissionv1.Delete),
+	)
+
+	DescribeTable("should answer 403 when the check finds no access",
+		func(operation admissionv1.Operation, message string) {
+			reviewErr = nil
+
+			resp := answer(operation)
+			Expect(resp.Allowed).To(BeFalse())
+			Expect(resp.Result.Code).To(BeEquivalentTo(http.StatusForbidden))
+			Expect(resp.Result.Message).To(ContainSubstring(message))
+		},
+		Entry("on create", admissionv1.Create, "workspace creator must be listed as a member"),
+		Entry("on update", admissionv1.Update, "only users with the 'admin' role"),
+		Entry("on delete", admissionv1.Delete, "only users with the 'admin' role"),
+	)
+
+	DescribeTable("should not need the check for a member of an admin group",
+		func(operation admissionv1.Operation) {
+			Expect(answer(operation, adminGroupID).Allowed).To(BeTrue())
+		},
+		Entry("on update", admissionv1.Update),
+		Entry("on delete", admissionv1.Delete),
+	)
 })
