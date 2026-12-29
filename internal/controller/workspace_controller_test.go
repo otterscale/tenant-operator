@@ -54,6 +54,13 @@ import (
 	ws "github.com/otterscale/tenant-operator/internal/workspace"
 )
 
+// Keycloak ids of the groups the specs use, named after the role they get.
+const (
+	adminGroup = "0b9d2c4e-51f7-4a86-9d3b-7e2a1c6f8d05"
+	editGroup  = "3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c"
+	viewGroup  = "c81e7a90-2d6b-4f13-8b4a-95d0e3f7a162"
+)
+
 func isObject[T client.Object](obj client.Object) bool {
 	_, ok := obj.(T)
 	return ok
@@ -617,12 +624,6 @@ var _ = Describe("Workspace Controller", func() {
 	})
 
 	Context("Workspace Groups", func() {
-		const (
-			adminGroup = "ops-leads"
-			editGroup  = "dev-team"
-			viewGroup  = "auditors"
-		)
-
 		userSubject := func(name string) rbacv1.Subject {
 			return rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: name}
 		}
@@ -658,11 +659,11 @@ var _ = Describe("Workspace Controller", func() {
 			fullyReconcile()
 
 			Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
-				userSubject(adminUser), groupSubject("oidc:ops-leads")))
+				userSubject(adminUser), groupSubject("oidc:"+adminGroup)))
 			Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
-				groupSubject("oidc:dev-team")))
+				groupSubject("oidc:" + editGroup)))
 			Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleView)).To(ConsistOf(
-				groupSubject("oidc:auditors")))
+				groupSubject("oidc:" + viewGroup)))
 		})
 
 		It("should keep a group-only role's RoleBinding until its groups are removed", func() {
@@ -719,7 +720,7 @@ var _ = Describe("Workspace Controller", func() {
 				fullyReconcile()
 
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleView)).To(ConsistOf(
-					userSubject(reporterSA), groupSubject("oidc:auditors")))
+					userSubject(reporterSA), groupSubject("oidc:"+viewGroup)))
 			})
 
 			It("should keep the ServiceAccount member out of Harbor", func() {
@@ -730,13 +731,15 @@ var _ = Describe("Workspace Controller", func() {
 			})
 		})
 
-		Context("with a member and a group of the same name", func() {
+		Context("with a member and a group of the same id", func() {
+			const sharedID = "7d5a0f3c-e4b2-4c69-a817-2b9c6d1e0f84"
+
 			BeforeEach(func() {
 				workspace.Spec.Members = []tenantv1alpha1.WorkspaceMember{
-					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "ops"},
+					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: sharedID},
 				}
 				workspace.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-					{Subject: "ops", Role: tenantv1alpha1.MemberRoleView},
+					{Subject: sharedID, Role: tenantv1alpha1.MemberRoleView},
 				}
 			})
 
@@ -744,13 +747,13 @@ var _ = Describe("Workspace Controller", func() {
 				fullyReconcile()
 
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
-					userSubject("ops")))
+					userSubject(sharedID)))
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleView)).To(ConsistOf(
-					groupSubject("oidc:ops")))
+					groupSubject("oidc:" + sharedID)))
 
 				Expect(harborFake.desiredMembers).To(ConsistOf(
-					harbor.ProjectMember{Kind: harbor.MemberUser, Name: "ops", RoleID: harbor.RoleProjectAdmin},
-					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: "ops", RoleID: harbor.RoleGuest},
+					harbor.ProjectMember{Kind: harbor.MemberUser, Name: sharedID, RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: sharedID, RoleID: harbor.RoleGuest},
 				))
 			})
 		})
@@ -794,7 +797,7 @@ var _ = Describe("Workspace Controller", func() {
 				harborFake.failedMembers = []harbor.MemberFailure{{
 					Operation: harbor.OperationAdd,
 					Member:    rejected,
-					Err:       goerrors.New(`adding group "dev-team": adding project member: unexpected status 500`),
+					Err:       fmt.Errorf("adding group %q: adding project member: unexpected status 500", editGroup),
 				}}
 
 				nsName := types.NamespacedName{Name: resourceName}
@@ -803,7 +806,7 @@ var _ = Describe("Workspace Controller", func() {
 
 				By("Still binding the groups in the cluster")
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
-					groupSubject("oidc:dev-team")))
+					groupSubject("oidc:" + editGroup)))
 
 				By("Still creating what is synced after the Harbor members")
 				fetchResource(&corev1.Secret{}, ws.ImagePullSecretName, namespaceName)
@@ -815,7 +818,7 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(readyCond).NotTo(BeNil())
 				Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
 				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
-				Expect(readyCond.Message).To(ContainSubstring(`group "dev-team"`))
+				Expect(readyCond.Message).To(ContainSubstring(fmt.Sprintf("group %q", editGroup)))
 
 				By("Retrying once Harbor accepts the group")
 				harborFake.failedMembers = nil
@@ -841,11 +844,11 @@ var _ = Describe("Workspace Controller", func() {
 				harborFake.failedMembers = []harbor.MemberFailure{{
 					Operation: harbor.OperationAdd,
 					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
-					Err:       goerrors.New(`adding group "dev-team": adding project member: unexpected status 500`),
+					Err:       fmt.Errorf("adding group %q: adding project member: unexpected status 500", editGroup),
 				}, {
 					Operation: harbor.OperationReRole,
 					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
-					Err:       goerrors.New(`updating group "auditors": updating project member role: unexpected status 403`),
+					Err:       fmt.Errorf("updating group %q: updating project member role: unexpected status 403", viewGroup),
 				}}
 
 				reconcileExpectingFailure()
@@ -854,8 +857,8 @@ var _ = Describe("Workspace Controller", func() {
 				var note string
 				Expect(recorder.Events).To(Receive(&note))
 				Expect(note).To(HavePrefix("Warning HarborMembersFailed "))
-				Expect(note).To(ContainSubstring(`adding group "dev-team": adding project member: unexpected status 500`))
-				Expect(note).To(ContainSubstring(`updating group "auditors": updating project member role: unexpected status 403`))
+				Expect(note).To(ContainSubstring(fmt.Sprintf("adding group %q: adding project member: unexpected status 500", editGroup)))
+				Expect(note).To(ContainSubstring(fmt.Sprintf("updating group %q: updating project member role: unexpected status 403", viewGroup)))
 			})
 
 			It("should say what access each failed member has, and who is still awaited", func() {
@@ -863,11 +866,11 @@ var _ = Describe("Workspace Controller", func() {
 				harborFake.failedMembers = []harbor.MemberFailure{{
 					Operation: harbor.OperationAdd,
 					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
-					Err:       goerrors.New(`adding group "dev-team": adding project member: unexpected status 500`),
+					Err:       fmt.Errorf("adding group %q: adding project member: unexpected status 500", editGroup),
 				}, {
 					Operation: harbor.OperationReRole,
 					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
-					Err:       goerrors.New(`updating group "auditors": updating project member role: unexpected status 500`),
+					Err:       fmt.Errorf("updating group %q: updating project member role: unexpected status 500", viewGroup),
 				}, {
 					Operation: harbor.OperationRemove,
 					Member:    harbor.ProjectMember{Kind: harbor.MemberUser, Name: "left-the-team", RoleID: harbor.RoleDeveloper},
@@ -880,35 +883,35 @@ var _ = Describe("Workspace Controller", func() {
 				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
 				Expect(readyCond).NotTo(BeNil())
 				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
-				Expect(readyCond.Message).To(Equal(
-					`Failed to remove these Harbor project members, they may still have access, retrying: user "left-the-team". ` +
-						`Failed to change the role of these Harbor project members, they may still have the old role, retrying: group "auditors". ` +
-						`Failed to add these Harbor project members, retrying: group "dev-team". ` +
-						`Waiting for Harbor users to be provisioned: admin-user`))
+				Expect(readyCond.Message).To(Equal(fmt.Sprintf(
+					`Failed to remove these Harbor project members, they may still have access, retrying: user "left-the-team". `+
+						`Failed to change the role of these Harbor project members, they may still have the old role, retrying: group %q. `+
+						`Failed to add these Harbor project members, retrying: group %q. `+
+						`Waiting for Harbor users to be provisioned: admin-user`, viewGroup, editGroup)))
 			})
 
 			It("should report an operation it has no sentence for after the others", func() {
 				harborFake.failedMembers = []harbor.MemberFailure{{
 					Operation: "archive",
 					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
-					Err:       goerrors.New(`archiving group "dev-team": unexpected status 500`),
+					Err:       fmt.Errorf("archiving group %q: unexpected status 500", editGroup),
 				}, {
 					Operation: harbor.OperationAdd,
 					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
-					Err:       goerrors.New(`adding group "auditors": unexpected status 500`),
+					Err:       fmt.Errorf("adding group %q: unexpected status 500", viewGroup),
 				}}
 
 				_, err := reconciler.Reconcile(ctx, reconcile.Request{Name: resourceName})
-				Expect(err).To(MatchError(ContainSubstring(`archiving group "dev-team": unexpected status 500`)))
+				Expect(err).To(MatchError(ContainSubstring(fmt.Sprintf("archiving group %q: unexpected status 500", editGroup))))
 
 				fetchResource(workspace, resourceName, "")
 				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
 				Expect(readyCond).NotTo(BeNil())
 				Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
 				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
-				Expect(readyCond.Message).To(Equal(
-					`Failed to add these Harbor project members, retrying: group "auditors". ` +
-						`Failed to sync these Harbor project members, retrying: group "dev-team"`))
+				Expect(readyCond.Message).To(Equal(fmt.Sprintf(
+					`Failed to add these Harbor project members, retrying: group %q. `+
+						`Failed to sync these Harbor project members, retrying: group %q`, viewGroup, editGroup)))
 			})
 
 			manyNames := func() []string {
@@ -984,7 +987,7 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(len(note)).To(BeNumerically("<=", 1024))
 				Expect(utf8.ValidString(note)).To(BeTrue(), "the cut must not split a character")
 				Expect(note).To(ContainSubstring(`removing group "ex-team": unexpected status 403`))
-				Expect(note).To(ContainSubstring(`adding group "ops-leads": unexpected status 500`))
+				Expect(note).To(ContainSubstring(fmt.Sprintf("adding group %q: unexpected status 500", adminGroup)))
 			})
 
 			Context("and a later step fails too", func() {
@@ -1135,7 +1138,7 @@ var _ = Describe("Workspace Controller", func() {
 			It("should revoke a removed group in the cluster while Harbor's member list cannot be read", func() {
 				fullyReconcile()
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
-					userSubject(adminUser), groupSubject("oidc:ops-leads")))
+					userSubject(adminUser), groupSubject("oidc:"+adminGroup)))
 
 				harborFake.membersErr = goerrors.New("listing project members: unexpected status 503")
 				keepOnlyTheEditGroup()
@@ -1172,7 +1175,7 @@ var _ = Describe("Workspace Controller", func() {
 			It("should revoke a removed group in the cluster while the Harbor credentials Secret is missing", func() {
 				fullyReconcile()
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
-					userSubject(adminUser), groupSubject("oidc:ops-leads")))
+					userSubject(adminUser), groupSubject("oidc:"+adminGroup)))
 
 				By("Taking the operator's Harbor Secret away, for this spec only")
 				var secret corev1.Secret
@@ -1204,14 +1207,14 @@ var _ = Describe("Workspace Controller", func() {
 				fullyReconcile()
 
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
-					groupSubject("corp-sso:dev-team")))
+					groupSubject("corp-sso:" + editGroup)))
 
 				By("Falling back to the default prefix when the key is cleared")
 				applyOperatorConfig(map[string]string{ws.GroupPrefixKey: ""})
 				executeReconcile()
 
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
-					groupSubject("oidc:dev-team")))
+					groupSubject("oidc:" + editGroup)))
 			})
 
 			It("should keep the groups bound while the prefix has surrounding whitespace", func() {
@@ -1222,9 +1225,9 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(err).To(HaveOccurred())
 
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
-					userSubject(adminUser), groupSubject("corp-sso:ops-leads")))
+					userSubject(adminUser), groupSubject("corp-sso:"+adminGroup)))
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
-					groupSubject("corp-sso:dev-team")))
+					groupSubject("corp-sso:" + editGroup)))
 
 				fetchResource(workspace, resourceName, "")
 				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)

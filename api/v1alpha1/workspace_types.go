@@ -75,28 +75,28 @@ type WorkspaceMember struct {
 
 // WorkspaceGroup grants a role to everyone who belongs to a group.
 type WorkspaceGroup struct {
-	// MaxLength is Keycloak's limit on a client role name, which is what
-	// OtterScale uses as the subject. The trim rule is there because a subject
-	// with surrounding whitespace never equals the group in a token, so it would
-	// grant nothing without an error; it is a CEL rule rather than a Pattern
-	// because clients may evaluate Patterns with a regex dialect lacking Unicode
-	// whitespace classes, and its cost is what makes Groups need a MaxItems.
+	// The format is a CEL rule rather than a Pattern because only a rule can say
+	// in its error what to enter. A rule needs a MaxLength here and a MaxItems on
+	// Groups to stay within the API server's cost limit. 255 is Keycloak's limit
+	// on a group name, so a name entered by mistake gets the rule's error too.
 
-	// Subject is the group's name as the identity provider issues it, without a
-	// prefix: in OtterScale, a client role of the dashboard's Keycloak client.
-	// Any characters are allowed, but not leading or trailing whitespace, and
-	// admission refuses a subject that starts with the operator's group prefix.
-	// The subject is not checked against the identity provider, so one nobody
-	// belongs to grants nothing.
-	// +kubebuilder:validation:MinLength=1
+	// Subject is the id Keycloak gave the group, a lowercase UUID. It is used
+	// directly as the Kubernetes RBAC Subject and as the name of the group member
+	// in Harbor, so the access stays when the group is renamed. The id is not
+	// checked against Keycloak, so one nobody belongs to grants nothing.
 	// +kubebuilder:validation:MaxLength=255
-	// +kubebuilder:validation:XValidation:rule="self == self.trim()",message="group subject must not be blank or start or end with whitespace"
+	// +kubebuilder:validation:XValidation:rule="self.matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')",message="group subject must be the id of a Keycloak group, a lowercase UUID such as 3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c, not its name"
 	// +required
 	Subject string `json:"subject"`
 
 	// Role defines the authorization level (admin, edit, view).
 	// +required
 	Role MemberRole `json:"role"`
+
+	// Name is the human-readable display name of the group. It has no effect on
+	// access.
+	// +optional
+	Name *string `json:"name,omitempty"`
 }
 
 // NetworkIsolationSpec configures the workspace's ingress restrictions, enforced

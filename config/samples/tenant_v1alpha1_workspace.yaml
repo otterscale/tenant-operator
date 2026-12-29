@@ -24,16 +24,15 @@ spec:
       subject: service-account-ci-reporter
       serviceAccount: true
 
-  # Optional. Groups granted access to the workspace, by the group name the
-  # identity provider puts in the token, without a prefix: the operator binds
-  # each one as the Kubernetes group "<GroupPrefix><subject>" ("oidc:dev-team"
-  # here), and a subject that already starts with the prefix is refused.
-  # Subjects are not checked against the identity provider, and each one may
-  # appear only once. Group admins do not count toward the required admin
-  # member above.
+  # Optional. Groups granted access to the workspace. The subject is the id
+  # Keycloak gave the group, a lowercase UUID, and never its name: the id stays
+  # the same when the group is renamed. The name is only for display. Subjects
+  # are not checked against Keycloak, and each one may appear only once. Group
+  # admins do not count toward the required admin member above.
   groups:
-    - subject: dev-team
+    - subject: 3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c
       role: edit
+      name: dev-team
 
   # Optional. Compute constraints applied to the workspace namespace.
   resourceQuota:
