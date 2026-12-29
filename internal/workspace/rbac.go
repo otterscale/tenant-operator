@@ -19,7 +19,6 @@ package workspace
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -30,52 +29,7 @@ import (
 	tenantv1alpha1 "github.com/otterscale/tenant-operator/api/v1alpha1"
 )
 
-const (
-	// GroupPrefixKey is the tenant-operator-config key carrying the prefix that
-	// turns a Workspace group's subject into the Kubernetes group bound in RBAC.
-	GroupPrefixKey = "GroupPrefix"
-
-	// DefaultGroupPrefix applies when GroupPrefixKey is unset or empty. It is
-	// the prefix the OtterScale server puts in front of the client roles it takes
-	// from the user's token.
-	DefaultGroupPrefix = "oidc:"
-)
-
-func OperatorGroupPrefix(ctx context.Context, c client.Client) (string, error) {
-	globalConfig, err := operatorConfigData(ctx, c)
-	if err != nil {
-		return "", err
-	}
-	prefix := globalConfig[GroupPrefixKey]
-	if prefix == "" {
-		return DefaultGroupPrefix, nil
-	}
-	if prefix != strings.TrimSpace(prefix) {
-		return "", fmt.Errorf("key %s of ConfigMap %s/%s is %q: a group prefix must not start or end with whitespace",
-			GroupPrefixKey, OperatorNamespace, OperatorConfigName, prefix)
-	}
-	return prefix, nil
-}
-
-func ValidateGroupSubjects(ctx context.Context, c client.Client, ws *tenantv1alpha1.Workspace) error {
-	if len(ws.Spec.Groups) == 0 {
-		return nil
-	}
-	prefix, err := OperatorGroupPrefix(ctx, c)
-	if err != nil {
-		return fmt.Errorf("failed to check the group subjects against the group prefix: %w", err)
-	}
-	for i, group := range ws.Spec.Groups {
-		if strings.HasPrefix(group.Subject, prefix) {
-			return fmt.Errorf(
-				"spec.groups[%d].subject %q starts with the group prefix %q: give the subject without the prefix, which the operator adds",
-				i, group.Subject, prefix)
-		}
-	}
-	return nil
-}
-
-func roleSubjects(w *tenantv1alpha1.Workspace, groupPrefix string) map[tenantv1alpha1.MemberRole][]rbacv1.Subject {
+func roleSubjects(w *tenantv1alpha1.Workspace) map[tenantv1alpha1.MemberRole][]rbacv1.Subject {
 	subjectsByRole := make(map[tenantv1alpha1.MemberRole][]rbacv1.Subject)
 	for _, member := range w.Spec.Members {
 		subjectsByRole[member.Role] = append(subjectsByRole[member.Role], rbacv1.Subject{
@@ -88,14 +42,14 @@ func roleSubjects(w *tenantv1alpha1.Workspace, groupPrefix string) map[tenantv1a
 		subjectsByRole[group.Role] = append(subjectsByRole[group.Role], rbacv1.Subject{
 			Kind:     rbacv1.GroupKind,
 			APIGroup: rbacv1.GroupName,
-			Name:     groupPrefix + group.Subject,
+			Name:     group.Subject,
 		})
 	}
 	return subjectsByRole
 }
 
 func HeldRoles(w *tenantv1alpha1.Workspace) []tenantv1alpha1.MemberRole {
-	subjectsByRole := roleSubjects(w, "")
+	subjectsByRole := roleSubjects(w)
 	var held []tenantv1alpha1.MemberRole
 	for _, role := range tenantv1alpha1.AllMemberRoles() {
 		if len(subjectsByRole[role]) > 0 {
@@ -106,14 +60,7 @@ func HeldRoles(w *tenantv1alpha1.Workspace) []tenantv1alpha1.MemberRole {
 }
 
 func ReconcileRoleBindings(ctx context.Context, c client.Client, scheme *runtime.Scheme, w *tenantv1alpha1.Workspace, version string) error {
-	var groupPrefix string
-	if len(w.Spec.Groups) > 0 {
-		var err error
-		if groupPrefix, err = OperatorGroupPrefix(ctx, c); err != nil {
-			return err
-		}
-	}
-	subjectsByRole := roleSubjects(w, groupPrefix)
+	subjectsByRole := roleSubjects(w)
 
 	// Deterministic order.
 	for _, role := range tenantv1alpha1.AllMemberRoles() {

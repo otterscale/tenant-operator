@@ -37,10 +37,10 @@ import (
 
 // SetupWorkspaceWebhookWithManager registers the Workspace webhook.
 //
-// Both hooks look up Workspaces and Namespaces through mgr.GetAPIReader()
-// rather than the cached client: a cache lagging the API server by a moment
-// would admit the very name conflicts these checks exist to prevent, and
-// workspaces are few enough that the extra round trip costs nothing.
+// Both hooks read through mgr.GetAPIReader() rather than the cached client: a
+// cache lagging the API server by a moment would admit the very name conflicts
+// these checks exist to prevent, and workspaces are few enough that the extra
+// round trip costs nothing.
 func SetupWorkspaceWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &tenantv1alpha1.Workspace{}).
 		WithDefaulter(&WorkspaceCustomDefaulter{
@@ -161,9 +161,10 @@ func defaultMemberLabels(ws *tenantv1alpha1.Workspace) {
 
 // WorkspaceCustomValidator enforces workspace-level authorization on mutating
 // operations: create requires the caller to list themselves as an admin member,
-// update and delete require an admin member or a member of an admin group, and a
-// cluster-privileged identity may do all three. On create and update it also
-// refuses a group subject that already carries the operator's group prefix.
+// update and delete require an admin member, a member of an admin group, or a
+// cluster-privileged identity.
+//
+// The authorization logic itself lives in internal/workspace/ for testability.
 type WorkspaceCustomValidator struct {
 	// Reader looks up existing Workspaces and Namespaces to check that the
 	// target namespace can still be claimed. Must be uncached — see
@@ -171,16 +172,12 @@ type WorkspaceCustomValidator struct {
 	Reader client.Reader
 
 	// Client submits the SubjectAccessReview backing the cluster-wide access
-	// check, and reads the operator config for the prefix that admin groups
-	// are matched under and that group subjects must not carry. Writes never
-	// go through the cache; the config read does, so right after the prefix
-	// changes it may briefly see the old one.
+	// check. Writes never go through the cache, so the manager's client is fine.
 	Client client.Client
 }
 
 // ValidateCreate ensures the requesting user is listed as an admin member of the
-// new Workspace. Privileged callers bypass that check, but not the checks of
-// the Workspace itself.
+// new Workspace. Privileged callers bypass the check.
 func (v *WorkspaceCustomValidator) ValidateCreate(ctx context.Context, ws *tenantv1alpha1.Workspace) (admission.Warnings, error) {
 	log.FromContext(ctx).Info("Validating Workspace creation", "name", ws.GetName())
 
@@ -203,13 +200,12 @@ func (v *WorkspaceCustomValidator) ValidateCreate(ctx context.Context, ws *tenan
 		return nil, err
 	}
 
-	if err := workspace.AuthorizeCreation(ctx, v.Client, req.UserInfo, ws); err != nil {
-		return nil, err
-	}
-
-	return nil, workspace.ValidateGroupSubjects(ctx, v.Client, ws)
+	return nil, workspace.AuthorizeCreation(ctx, v.Client, req.UserInfo, ws)
 }
 
+// ValidateUpdate ensures only workspace admins (or privileged identities) can
+// modify an existing Workspace. It checks the old object, so a user cannot grant
+// themselves admin and approve it in the same request.
 func (v *WorkspaceCustomValidator) ValidateUpdate(ctx context.Context, oldWorkspace, newWorkspace *tenantv1alpha1.Workspace) (admission.Warnings, error) {
 	log.FromContext(ctx).Info("Validating Workspace update", "name", newWorkspace.GetName())
 
@@ -218,13 +214,11 @@ func (v *WorkspaceCustomValidator) ValidateUpdate(ctx context.Context, oldWorksp
 		return nil, fmt.Errorf("unable to retrieve admission request from context: %w", err)
 	}
 
-	if err := workspace.AuthorizeModification(ctx, v.Client, req.UserInfo, oldWorkspace); err != nil {
-		return nil, err
-	}
-
-	return nil, workspace.ValidateGroupSubjects(ctx, v.Client, newWorkspace)
+	return nil, workspace.AuthorizeModification(ctx, v.Client, req.UserInfo, oldWorkspace)
 }
 
+// ValidateDelete ensures only workspace admins (or privileged identities) can
+// delete a Workspace.
 func (v *WorkspaceCustomValidator) ValidateDelete(ctx context.Context, ws *tenantv1alpha1.Workspace) (admission.Warnings, error) {
 	log.FromContext(ctx).Info("Validating Workspace deletion", "name", ws.GetName())
 

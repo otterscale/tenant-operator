@@ -40,6 +40,13 @@ import (
 	"github.com/otterscale/tenant-operator/internal/workspace"
 )
 
+// Keycloak ids of the groups the specs use, named after the role they get.
+const (
+	adminGroup = "0b9d2c4e-51f7-4a86-9d3b-7e2a1c6f8d05"
+	editGroup  = "3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c"
+	viewGroup  = "c81e7a90-2d6b-4f13-8b4a-95d0e3f7a162"
+)
+
 func newWorkspace(members []tenantv1alpha1.WorkspaceMember) *tenantv1alpha1.Workspace {
 	return newWorkspaceWithName("test-workspace", "test-ns", members)
 }
@@ -138,11 +145,11 @@ var _ = Describe("AuthorizeCreation", func() {
 
 		It("should deny a creator who is admin only through a group", func() {
 			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-				{Subject: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin},
+				{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
 			}
 
 			err := workspace.AuthorizeCreation(ctx, c,
-				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, ws)
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{adminGroup}}, ws)
 			Expect(err).To(MatchError(ContainSubstring("workspace creator must be listed as a member with the 'admin' role")))
 		})
 	})
@@ -221,11 +228,12 @@ var _ = Describe("AuthorizeModification", func() {
 			c = newFakeClient(nil)
 			ws = newWorkspace([]tenantv1alpha1.WorkspaceMember{
 				{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
+				{Role: tenantv1alpha1.MemberRoleView, Subject: "bob"},
 			})
 			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-				{Subject: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin},
-				{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
-				{Subject: "auditors", Role: tenantv1alpha1.MemberRoleView},
+				{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin, Name: new("dev-admins")},
+				{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit, Name: new("dev-team")},
+				{Subject: viewGroup, Role: tenantv1alpha1.MemberRoleView},
 			}
 		})
 
@@ -239,105 +247,54 @@ var _ = Describe("AuthorizeModification", func() {
 				}
 			},
 			Entry("member of an admin group is allowed",
-				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, true),
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{adminGroup}}, true),
 			Entry("admin group among other groups is allowed",
-				authenticationv1.UserInfo{Username: "dave", Groups: []string{"system:authenticated", "oidc:dev-admins"}}, true),
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"system:authenticated", "oidc:user", adminGroup}}, true),
 			Entry("member of an edit group is denied",
-				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-team"}}, false),
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{editGroup}}, false),
 			Entry("member of a view group is denied",
-				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:auditors"}}, false),
-			Entry("admin group name without the prefix is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{viewGroup}}, false),
+			Entry("view member who is also in an admin group is allowed",
+				authenticationv1.UserInfo{Username: "bob", Groups: []string{adminGroup}}, true),
+			Entry("admin member who is also in a view group is allowed",
+				authenticationv1.UserInfo{Username: "alice", Groups: []string{viewGroup}}, true),
+			Entry("client role named like the admin group's id is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:" + adminGroup}}, false),
+			Entry("client role named like the admin role is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:admin"}}, false),
+			Entry("admin group's display name is denied",
 				authenticationv1.UserInfo{Username: "dave", Groups: []string{"dev-admins"}}, false),
-			Entry("admin group name under another prefix is denied",
-				authenticationv1.UserInfo{Username: "dave", Groups: []string{"corp-sso:dev-admins"}}, false),
-			Entry("username equal to the admin group name is denied",
-				authenticationv1.UserInfo{Username: "oidc:dev-admins"}, false),
+			Entry("admin group's id in uppercase is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{strings.ToUpper(adminGroup)}}, false),
+			Entry("username equal to the admin group's id is denied",
+				authenticationv1.UserInfo{Username: adminGroup}, false),
 		)
 
-		It("should deny a caller whose group is named like a personal admin's subject", func() {
-			ws = newWorkspace([]tenantv1alpha1.WorkspaceMember{
-				{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "oidc:dev-team"},
-			})
+		It("should go by the id when a group's display name is another group's id", func() {
 			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-				{Subject: "ops-leads", Role: tenantv1alpha1.MemberRoleAdmin},
+				{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin, Name: new(editGroup)},
+				{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit, Name: new(adminGroup)},
 			}
 
+			Expect(workspace.AuthorizeModification(ctx, c,
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{editGroup}}, ws)).NotTo(Succeed())
+			Expect(workspace.AuthorizeModification(ctx, c,
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{adminGroup}}, ws)).To(Succeed())
+		})
+
+		It("should deny a caller whose group has the id of a personal admin", func() {
+			ws = newWorkspace([]tenantv1alpha1.WorkspaceMember{
+				{Role: tenantv1alpha1.MemberRoleAdmin, Subject: editGroup},
+			})
+
 			err := workspace.AuthorizeModification(ctx, c,
-				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-team"}}, ws)
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{editGroup}}, ws)
 			Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
-
-			Expect(workspace.AuthorizeModification(ctx, c,
-				authenticationv1.UserInfo{Username: "erin", Groups: []string{"oidc:ops-leads"}}, ws)).To(Succeed())
-		})
-
-		It("should match admin groups under the prefix set in the operator config", func() {
-			c = newFakeClient(nil, &corev1.ConfigMap{
-				Name:      workspace.OperatorConfigName,
-				Namespace: workspace.OperatorNamespace,
-				Data:      map[string]string{workspace.GroupPrefixKey: "corp-sso:"},
-			})
-
-			Expect(workspace.AuthorizeModification(ctx, c,
-				authenticationv1.UserInfo{Username: "dave", Groups: []string{"corp-sso:dev-admins"}}, ws)).To(Succeed())
-			Expect(workspace.AuthorizeModification(ctx, c,
-				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, ws)).NotTo(Succeed())
-		})
-
-		Context("when the operator config cannot be read", func() {
-			BeforeEach(func() {
-				c = interceptor.NewClient(newFakeClient([]string{"super-admin"}).(client.WithWatch), interceptor.Funcs{
-					Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-						if _, ok := obj.(*corev1.ConfigMap); ok {
-							return fmt.Errorf("connection refused")
-						}
-						return cl.Get(ctx, key, obj, opts...)
-					},
-				})
-			})
-
-			It("should deny a member of an admin group, reporting the read error", func() {
-				err := workspace.AuthorizeModification(ctx, c,
-					authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, ws)
-				Expect(err).To(MatchError(ContainSubstring("connection refused")))
-			})
-
-			It("should report the read error next to a failed cluster-wide access check", func() {
-				c = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
-					Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
-						return fmt.Errorf("the authorizer is away")
-					},
-				})
-
-				err := workspace.AuthorizeModification(ctx, c,
-					authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, ws)
-				Expect(err).To(MatchError(And(
-					ContainSubstring("failed to check workspace group roles: reading operator ConfigMap"),
-					ContainSubstring("connection refused"),
-					ContainSubstring("failed to check cluster-wide access: the authorizer is away"),
-				)))
-			})
-
-			It("should still allow a user granted cluster-wide access", func() {
-				Expect(workspace.AuthorizeModification(ctx, c,
-					authenticationv1.UserInfo{Username: "super-admin"}, ws)).To(Succeed())
-			})
-
-			It("should still allow an admin member", func() {
-				Expect(workspace.AuthorizeModification(ctx, c,
-					authenticationv1.UserInfo{Username: "alice"}, ws)).To(Succeed())
-			})
-
-			It("should not read the config for a workspace without an admin group", func() {
-				ws.Spec.Groups = ws.Spec.Groups[1:]
-				err := workspace.AuthorizeModification(ctx, c,
-					authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-admins"}}, ws)
-				Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
-			})
 		})
 
 		It("should tell a denied caller that an admin group also counts", func() {
 			err := workspace.AuthorizeModification(ctx, c,
-				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-team"}}, ws)
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{editGroup}}, ws)
 			Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
 			Expect(err).To(MatchError(ContainSubstring("group")))
 		})

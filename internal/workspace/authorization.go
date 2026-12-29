@@ -18,14 +18,11 @@ package workspace
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/validate/content"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -53,7 +50,7 @@ func AuthorizeCreation(ctx context.Context, c client.Client, userInfo authentica
 
 	ok, err := hasClusterWideAccess(ctx, c, userInfo)
 	if err != nil {
-		return failedCheck(err)
+		return fmt.Errorf("failed to check cluster-wide access: %w", err)
 	}
 	if ok {
 		return nil
@@ -84,31 +81,19 @@ func AuthorizeModification(ctx context.Context, c client.Client, userInfo authen
 		return nil
 	}
 
-	groupAdmin, groupErr := isWorkspaceGroupAdmin(ctx, c, userInfo, workspace)
-	if groupAdmin {
+	if isWorkspaceGroupAdmin(userInfo.Groups, workspace) {
 		return nil
-	}
-	if groupErr != nil {
-		groupErr = fmt.Errorf("failed to check workspace group roles: %w", groupErr)
 	}
 
 	ok, err := hasClusterWideAccess(ctx, c, userInfo)
+	if err != nil {
+		return fmt.Errorf("failed to check cluster-wide access: %w", err)
+	}
 	if ok {
 		return nil
 	}
 
-	if err := errors.Join(groupErr, err); err != nil {
-		return failedCheck(err)
-	}
 	return fmt.Errorf("only users with the 'admin' role defined in this workspace, as a member or through a group, can modify or delete it")
-}
-
-// failedCheck reports checks that could not be made, as the server's failure
-// and not as a refusal. The admission handler answers with the first Kubernetes
-// API error inside an error and drops the text around it, so the whole text
-// goes into one such error.
-func failedCheck(err error) error {
-	return apierrors.NewInternalError(err)
 }
 
 // hasClusterWideAccess reports whether the cluster authorizer grants the user
@@ -140,7 +125,7 @@ func hasClusterWideAccess(ctx context.Context, c client.Client, userInfo authent
 		},
 	}
 	if err := c.Create(ctx, review); err != nil {
-		return false, fmt.Errorf("failed to check cluster-wide access: %w", err)
+		return false, err
 	}
 	return review.Status.Allowed, nil
 }
@@ -178,24 +163,13 @@ func ValidateWorkspaceName(name string) error {
 	return nil
 }
 
-func isWorkspaceGroupAdmin(ctx context.Context, c client.Client, userInfo authenticationv1.UserInfo, workspace *tenantv1alpha1.Workspace) (bool, error) {
-	hasAdminGroup := slices.ContainsFunc(workspace.Spec.Groups, func(g tenantv1alpha1.WorkspaceGroup) bool {
-		return g.Role == tenantv1alpha1.MemberRoleAdmin
-	})
-	if !hasAdminGroup {
-		return false, nil
-	}
-
-	prefix, err := OperatorGroupPrefix(ctx, c)
-	if err != nil {
-		return false, err
-	}
-	for _, subject := range roleSubjects(workspace, prefix)[tenantv1alpha1.MemberRoleAdmin] {
-		if subject.Kind == rbacv1.GroupKind && slices.Contains(userInfo.Groups, subject.Name) {
-			return true, nil
+func isWorkspaceGroupAdmin(groups []string, workspace *tenantv1alpha1.Workspace) bool {
+	for _, g := range workspace.Spec.Groups {
+		if g.Role == tenantv1alpha1.MemberRoleAdmin && slices.Contains(groups, g.Subject) {
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 func isWorkspaceAdmin(username string, workspace *tenantv1alpha1.Workspace) bool {

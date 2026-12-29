@@ -68,14 +68,6 @@ func TestOperatorConfigChangedPredicate(t *testing.T) {
 		}
 	})
 
-	t.Run("update on a changed group prefix", func(t *testing.T) {
-		old := operatorConfigMap(map[string]string{ws.GroupPrefixKey: "oidc:"})
-		updated := operatorConfigMap(map[string]string{ws.GroupPrefixKey: "corp-sso:"})
-		if !p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: updated}) {
-			t.Error("a changed group prefix was filtered out, so no workspace is re-bound")
-		}
-	})
-
 	t.Run("update with unchanged data", func(t *testing.T) {
 		data := map[string]string{ws.RancherProjectIDKey: "c-m-abcde:p-vwxyz"}
 		old := operatorConfigMap(data)

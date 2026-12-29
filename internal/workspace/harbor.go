@@ -148,8 +148,8 @@ func ReconcileHarbor(
 	}
 	for _, g := range w.Spec.Groups {
 		harborMembers = append(harborMembers, harbor.ProjectMember{
-			// Harbor reads groups from a token claim that carries the bare name,
-			// so the RBAC group prefix does not apply here.
+			// Harbor reads the same group ids from the user's token, so the id is
+			// the name it knows the group by.
 			Kind:   harbor.MemberGroup,
 			Name:   g.Subject,
 			RoleID: harborRoleID(g.Role),

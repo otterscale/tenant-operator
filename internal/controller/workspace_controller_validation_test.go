@@ -348,8 +348,8 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 			}
 			Expect(k8sClient.Create(ctx, workspace)).To(Succeed())
 
-			groupAdminClient = createImpersonatedClient("dave", []string{"system:authenticated", "oidc:" + adminGroup})
-			groupEditorClient = createImpersonatedClient("dave", []string{"system:authenticated", "oidc:" + editGroup})
+			groupAdminClient = createImpersonatedClient("dave", []string{"system:authenticated", adminGroup})
+			groupEditorClient = createImpersonatedClient("dave", []string{"system:authenticated", editGroup})
 		})
 
 		It("should allow a member of an admin group to update workspace", func() {

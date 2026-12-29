@@ -18,19 +18,14 @@ package v1alpha1
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"maps"
-	"net/http"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -297,6 +292,12 @@ func newGroupAdminAdmissionContext(user authenticationv1.UserInfo) context.Conte
 }
 
 var _ = Describe("Workspace Validator group admins", func() {
+	const (
+		adminGroup = "0b9d2c4e-51f7-4a86-9d3b-7e2a1c6f8d05"
+		editGroup  = "3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c"
+		viewGroup  = "c81e7a90-2d6b-4f13-8b4a-95d0e3f7a162"
+	)
+
 	var (
 		validator WorkspaceCustomValidator
 		oldWs     *tenantv1alpha1.Workspace
@@ -313,18 +314,18 @@ var _ = Describe("Workspace Validator group admins", func() {
 					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
 				},
 				Groups: []tenantv1alpha1.WorkspaceGroup{
-					{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
+					{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
 				},
 			},
 		}
-		dave = authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-team"}}
+		dave = authenticationv1.UserInfo{Username: "dave", Groups: []string{editGroup}}
 	})
 
 	It("should let a member of an admin group update and delete the workspace", func() {
 		oldWs.Spec.Groups[0].Role = tenantv1alpha1.MemberRoleAdmin
 		newWs := oldWs.DeepCopy()
 		newWs.Spec.Groups = append(newWs.Spec.Groups, tenantv1alpha1.WorkspaceGroup{
-			Subject: "auditors", Role: tenantv1alpha1.MemberRoleView,
+			Subject: viewGroup, Role: tenantv1alpha1.MemberRoleView,
 		})
 
 		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(dave), oldWs, newWs)
@@ -343,10 +344,10 @@ var _ = Describe("Workspace Validator group admins", func() {
 	})
 
 	It("should deny adding the caller's own group as admin", func() {
-		dave.Groups = []string{"oidc:dev-admins"}
+		dave.Groups = []string{adminGroup}
 		newWs := oldWs.DeepCopy()
 		newWs.Spec.Groups = append(newWs.Spec.Groups, tenantv1alpha1.WorkspaceGroup{
-			Subject: "dev-admins", Role: tenantv1alpha1.MemberRoleAdmin,
+			Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin,
 		})
 
 		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(dave), oldWs, newWs)
@@ -356,259 +357,5 @@ var _ = Describe("Workspace Validator group admins", func() {
 	It("should deny a member of an edit group deleting the workspace", func() {
 		_, err := validator.ValidateDelete(newGroupAdminAdmissionContext(dave), oldWs)
 		Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
-	})
-})
-
-// These go through the admission handler, as it picks the part of an error that
-// the caller gets to see.
-var _ = Describe("Workspace Validator failed checks", func() {
-	const (
-		configFailure = "failed to check workspace group roles: key GroupPrefix of ConfigMap " +
-			`otterscale-system/tenant-operator-config is "oidc: "`
-		reviewFailure = "failed to check cluster-wide access: subjectaccessreviews.authorization.k8s.io is forbidden"
-	)
-
-	var (
-		validator *WorkspaceCustomValidator
-		reviewErr error
-		ws        *tenantv1alpha1.Workspace
-	)
-
-	answer := func(operation admissionv1.Operation) *metav1.Status {
-		s := runtime.NewScheme()
-		Expect(tenantv1alpha1.AddToScheme(s)).To(Succeed())
-		raw, err := json.Marshal(ws)
-		Expect(err).NotTo(HaveOccurred())
-
-		req := admission.Request{
-			Operation: operation,
-			UserInfo:  authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:dev-team"}},
-		}
-		if operation != admissionv1.Delete {
-			req.Object.Raw = raw
-		}
-		if operation != admissionv1.Create {
-			req.OldObject.Raw = raw
-		}
-		resp := admission.WithValidator(s, validator).Handler.Handle(context.Background(), req)
-		Expect(resp.Allowed).To(BeFalse())
-		return resp.Result
-	}
-
-	BeforeEach(func() {
-		reviewErr = apierrors.NewForbidden(
-			authorizationv1.Resource("subjectaccessreviews"), "", errors.New("the operator may not create them"))
-		config := newGroupPrefixClient(map[string]string{workspace.GroupPrefixKey: "oidc: "}, nil)
-		validator = &WorkspaceCustomValidator{
-			Reader: newGroupPrefixReader(),
-			Client: interceptor.NewClient(config.(client.WithWatch), interceptor.Funcs{
-				Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
-					return reviewErr
-				},
-			}),
-		}
-		ws = &tenantv1alpha1.Workspace{
-			Name: "test-workspace",
-			Spec: tenantv1alpha1.WorkspaceSpec{
-				Namespace: "test-ns",
-				Members: []tenantv1alpha1.WorkspaceMember{
-					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
-				},
-				Groups: []tenantv1alpha1.WorkspaceGroup{
-					{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleAdmin},
-				},
-			},
-		}
-	})
-
-	DescribeTable("should show the caller both checks when both fail",
-		func(operation admissionv1.Operation) {
-			result := answer(operation)
-			Expect(result.Message).To(And(ContainSubstring(configFailure), ContainSubstring(reviewFailure)))
-			Expect(result.Code).To(BeEquivalentTo(http.StatusInternalServerError))
-		},
-		Entry("on update", admissionv1.Update),
-		Entry("on delete", admissionv1.Delete),
-	)
-
-	DescribeTable("should say which check failed when only the cluster-wide one does",
-		func(operation admissionv1.Operation) {
-			ws.Spec.Groups = nil
-
-			result := answer(operation)
-			Expect(result.Message).To(ContainSubstring(reviewFailure))
-			Expect(result.Code).To(BeEquivalentTo(http.StatusInternalServerError))
-		},
-		Entry("on create", admissionv1.Create),
-		Entry("on update", admissionv1.Update),
-		Entry("on delete", admissionv1.Delete),
-	)
-
-	It("should show the failed group check when the cluster-wide one finds no access", func() {
-		reviewErr = nil
-
-		result := answer(admissionv1.Delete)
-		Expect(result.Message).To(ContainSubstring(configFailure))
-		Expect(result.Code).To(BeEquivalentTo(http.StatusInternalServerError))
-	})
-
-	It("should answer 403 when the checks are made and find no access", func() {
-		reviewErr = nil
-		ws.Spec.Groups = nil
-
-		result := answer(admissionv1.Delete)
-		Expect(result.Message).To(ContainSubstring("only users with the 'admin' role"))
-		Expect(result.Code).To(BeEquivalentTo(http.StatusForbidden))
-	})
-})
-
-func newGroupPrefixReader() client.Reader {
-	s := runtime.NewScheme()
-	Expect(corev1.AddToScheme(s)).To(Succeed())
-	Expect(tenantv1alpha1.AddToScheme(s)).To(Succeed())
-	return fake.NewClientBuilder().WithScheme(s).Build()
-}
-
-func newGroupPrefixClient(config map[string]string, getErr error) client.Client {
-	s := runtime.NewScheme()
-	Expect(corev1.AddToScheme(s)).To(Succeed())
-
-	builder := fake.NewClientBuilder().WithScheme(s)
-	if config != nil {
-		builder = builder.WithObjects(&corev1.ConfigMap{
-			Name:      workspace.OperatorConfigName,
-			Namespace: workspace.OperatorNamespace,
-			Data:      config,
-		})
-	}
-	return builder.WithInterceptorFuncs(interceptor.Funcs{
-		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*corev1.ConfigMap); ok && getErr != nil {
-				return getErr
-			}
-			return c.Get(ctx, key, obj, opts...)
-		},
-	}).Build()
-}
-
-var _ = Describe("Workspace Validator group prefix", func() {
-	var (
-		ws   *tenantv1alpha1.Workspace
-		root authenticationv1.UserInfo
-	)
-
-	newValidator := func(c client.Client) WorkspaceCustomValidator {
-		return WorkspaceCustomValidator{Reader: newGroupPrefixReader(), Client: c}
-	}
-
-	BeforeEach(func() {
-		ws = &tenantv1alpha1.Workspace{
-			Name: "test-workspace",
-			Spec: tenantv1alpha1.WorkspaceSpec{
-				Namespace: "test-ns",
-				Members: []tenantv1alpha1.WorkspaceMember{
-					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
-				},
-				Groups: []tenantv1alpha1.WorkspaceGroup{
-					{Subject: "dev-team", Role: tenantv1alpha1.MemberRoleEdit},
-					{Subject: "oidc:auditors", Role: tenantv1alpha1.MemberRoleView},
-				},
-			},
-		}
-		root = authenticationv1.UserInfo{Username: "root", Groups: []string{"system:masters"}}
-	})
-
-	It("should refuse a subject with the prefix on create, naming the entry", func() {
-		validator := newValidator(newGroupPrefixClient(nil, nil))
-
-		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
-		Expect(err).To(MatchError(And(
-			ContainSubstring(`spec.groups[1].subject "oidc:auditors"`),
-			ContainSubstring(`group prefix "oidc:"`),
-			ContainSubstring("without the prefix"),
-		)))
-	})
-
-	It("should refuse a subject with the prefix on update", func() {
-		validator := newValidator(newGroupPrefixClient(nil, nil))
-		oldWs := ws.DeepCopy()
-		oldWs.Spec.Groups = oldWs.Spec.Groups[:1]
-
-		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(root), oldWs, ws)
-		Expect(err).To(MatchError(ContainSubstring(`spec.groups[1].subject "oidc:auditors"`)))
-	})
-
-	It("should admit subjects without the prefix", func() {
-		validator := newValidator(newGroupPrefixClient(nil, nil))
-		ws.Spec.Groups[1].Subject = "auditors"
-
-		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
-		Expect(err).NotTo(HaveOccurred())
-	})
-
-	It("should admit a subject that has the prefix elsewhere than at its start", func() {
-		validator := newValidator(newGroupPrefixClient(nil, nil))
-		ws.Spec.Groups[1].Subject = "team-oidc:auditors"
-
-		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
-		Expect(err).NotTo(HaveOccurred())
-	})
-
-	It("should let a workspace that already lists a subject with the prefix be corrected", func() {
-		validator := newValidator(newGroupPrefixClient(nil, nil))
-		newWs := ws.DeepCopy()
-		newWs.Spec.Groups[1].Subject = "auditors"
-
-		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(root), ws, newWs)
-		Expect(err).NotTo(HaveOccurred())
-	})
-
-	It("should let a workspace that lists a subject with the prefix be deleted", func() {
-		validator := newValidator(newGroupPrefixClient(nil, nil))
-
-		_, err := validator.ValidateDelete(newGroupAdminAdmissionContext(root), ws)
-		Expect(err).NotTo(HaveOccurred())
-	})
-
-	It("should check against the prefix the operator config sets", func() {
-		validator := newValidator(newGroupPrefixClient(map[string]string{workspace.GroupPrefixKey: "corp-sso:"}, nil))
-
-		By("Admitting a subject under the default prefix, which is no prefix here")
-		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
-		Expect(err).NotTo(HaveOccurred())
-
-		ws.Spec.Groups[0].Subject = "corp-sso:dev-team"
-		_, err = validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
-		Expect(err).To(MatchError(And(
-			ContainSubstring(`spec.groups[0].subject "corp-sso:dev-team"`),
-			ContainSubstring(`group prefix "corp-sso:"`),
-		)))
-	})
-
-	It("should refuse a workspace with groups while the operator config cannot be read", func() {
-		validator := newValidator(newGroupPrefixClient(nil, errors.New("the API server is away")))
-
-		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
-		Expect(err).To(MatchError(ContainSubstring("the API server is away")))
-
-		oldWs := ws.DeepCopy()
-		_, err = validator.ValidateUpdate(newGroupAdminAdmissionContext(root), oldWs, ws)
-		Expect(err).To(MatchError(ContainSubstring("the API server is away")))
-	})
-
-	It("should refuse a workspace with groups while the configured prefix has surrounding whitespace", func() {
-		validator := newValidator(newGroupPrefixClient(map[string]string{workspace.GroupPrefixKey: "oidc:\n"}, nil))
-		ws.Spec.Groups = ws.Spec.Groups[:1]
-
-		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
-		Expect(err).To(MatchError(ContainSubstring("key GroupPrefix of ConfigMap otterscale-system/tenant-operator-config")))
-	})
-
-	It("should not read the operator config for a workspace without groups", func() {
-		validator := newValidator(newGroupPrefixClient(nil, errors.New("the API server is away")))
-		ws.Spec.Groups = nil
-
-		_, err := validator.ValidateCreate(newGroupAdminAdmissionContext(root), ws)
-		Expect(err).NotTo(HaveOccurred())
 	})
 })
