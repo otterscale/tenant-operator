@@ -54,11 +54,10 @@ import (
 	ws "github.com/otterscale/tenant-operator/internal/workspace"
 )
 
-// Keycloak ids of the groups the specs use, named after the role they get.
 const (
-	adminGroup = "0b9d2c4e-51f7-4a86-9d3b-7e2a1c6f8d05"
-	editGroup  = "3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c"
-	viewGroup  = "c81e7a90-2d6b-4f13-8b4a-95d0e3f7a162"
+	adminGroupID = "0b9d2c4e-51f7-4a86-9d3b-7e2a1c6f8d05"
+	editGroupID  = "3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c"
+	viewGroupID  = "c81e7a90-2d6b-4f13-8b4a-95d0e3f7a162"
 )
 
 func isObject[T client.Object](obj client.Object) bool {
@@ -648,9 +647,9 @@ var _ = Describe("Workspace Controller", func() {
 		BeforeEach(func() {
 			workspace = makeWorkspace(resourceName, namespaceName, func(w *tenantv1alpha1.Workspace) {
 				w.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-					{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
-					{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
-					{Subject: viewGroup, Role: tenantv1alpha1.MemberRoleView},
+					{Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin},
+					{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit},
+					{Subject: viewGroupID, Role: tenantv1alpha1.MemberRoleView},
 				}
 			})
 		})
@@ -659,11 +658,11 @@ var _ = Describe("Workspace Controller", func() {
 			fullyReconcile()
 
 			Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
-				userSubject(adminUser), groupSubject(adminGroup)))
+				userSubject(adminUser), groupSubject(adminGroupID)))
 			Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
-				groupSubject(editGroup)))
+				groupSubject(editGroupID)))
 			Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleView)).To(ConsistOf(
-				groupSubject(viewGroup)))
+				groupSubject(viewGroupID)))
 		})
 
 		It("should keep a group-only role's RoleBinding until its groups are removed", func() {
@@ -720,7 +719,7 @@ var _ = Describe("Workspace Controller", func() {
 				fullyReconcile()
 
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleView)).To(ConsistOf(
-					userSubject(reporterSA), groupSubject(viewGroup)))
+					userSubject(reporterSA), groupSubject(viewGroupID)))
 			})
 
 			It("should keep the ServiceAccount member out of Harbor", func() {
@@ -761,9 +760,9 @@ var _ = Describe("Workspace Controller", func() {
 		Context("with display names", func() {
 			BeforeEach(func() {
 				workspace.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-					{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin, Name: new("system:authenticated")},
-					{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit, Name: new("dev-team")},
-					{Subject: viewGroup, Role: tenantv1alpha1.MemberRoleView, Name: new("dev-team")},
+					{Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin, Name: new("system:authenticated")},
+					{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit, Name: new("dev-team")},
+					{Subject: viewGroupID, Role: tenantv1alpha1.MemberRoleView, Name: new("dev-team")},
 				}
 			})
 
@@ -777,15 +776,15 @@ var _ = Describe("Workspace Controller", func() {
 				fullyReconcile()
 
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
-					userSubject(adminUser), groupSubject(adminGroup)))
-				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(groupSubject(editGroup)))
-				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleView)).To(ConsistOf(groupSubject(viewGroup)))
+					userSubject(adminUser), groupSubject(adminGroupID)))
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(groupSubject(editGroupID)))
+				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleView)).To(ConsistOf(groupSubject(viewGroupID)))
 
 				Expect(harborFake.desiredMembers).To(ConsistOf(
 					harbor.ProjectMember{Kind: harbor.MemberUser, Name: adminUser, RoleID: harbor.RoleProjectAdmin},
-					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: adminGroup, RoleID: harbor.RoleProjectAdmin},
-					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
-					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: adminGroupID, RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroupID, RoleID: harbor.RoleDeveloper},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroupID, RoleID: harbor.RoleGuest},
 				))
 			})
 
@@ -811,9 +810,9 @@ var _ = Describe("Workspace Controller", func() {
 
 				Expect(harborFake.desiredMembers).To(ConsistOf(
 					harbor.ProjectMember{Kind: harbor.MemberUser, Name: adminUser, RoleID: harbor.RoleProjectAdmin},
-					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: adminGroup, RoleID: harbor.RoleProjectAdmin},
-					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
-					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: adminGroupID, RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroupID, RoleID: harbor.RoleDeveloper},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroupID, RoleID: harbor.RoleGuest},
 				))
 			})
 
@@ -822,16 +821,16 @@ var _ = Describe("Workspace Controller", func() {
 
 				fetchResource(workspace, resourceName, "")
 				workspace.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-					{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
-					{Subject: editGroup, Role: tenantv1alpha1.MemberRoleView},
+					{Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin},
+					{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleView},
 				}
 				Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
 				executeReconcile()
 
 				Expect(harborFake.desiredMembers).To(ConsistOf(
 					harbor.ProjectMember{Kind: harbor.MemberUser, Name: adminUser, RoleID: harbor.RoleProjectAdmin},
-					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: adminGroup, RoleID: harbor.RoleProjectAdmin},
-					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleGuest},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: adminGroupID, RoleID: harbor.RoleProjectAdmin},
+					harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroupID, RoleID: harbor.RoleGuest},
 				))
 			})
 
@@ -840,11 +839,11 @@ var _ = Describe("Workspace Controller", func() {
 				workspace.Spec.NetworkIsolation.Enabled = true
 				Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
 
-				rejected := harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper}
+				rejected := harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroupID, RoleID: harbor.RoleDeveloper}
 				harborFake.failedMembers = []harbor.MemberFailure{{
 					Operation: harbor.OperationAdd,
 					Member:    rejected,
-					Err:       fmt.Errorf("adding group %q: adding project member: unexpected status 500", editGroup),
+					Err:       fmt.Errorf("adding group %q: adding project member: unexpected status 500", editGroupID),
 				}}
 
 				nsName := types.NamespacedName{Name: resourceName}
@@ -853,7 +852,7 @@ var _ = Describe("Workspace Controller", func() {
 
 				By("Still binding the groups in the cluster")
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleEdit)).To(ConsistOf(
-					groupSubject(editGroup)))
+					groupSubject(editGroupID)))
 
 				By("Still creating what is synced after the Harbor members")
 				fetchResource(&corev1.Secret{}, ws.ImagePullSecretName, namespaceName)
@@ -865,7 +864,7 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(readyCond).NotTo(BeNil())
 				Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
 				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
-				Expect(readyCond.Message).To(ContainSubstring(fmt.Sprintf("group %q", editGroup)))
+				Expect(readyCond.Message).To(ContainSubstring(fmt.Sprintf("group %q", editGroupID)))
 
 				By("Retrying once Harbor accepts the group")
 				harborFake.failedMembers = nil
@@ -890,12 +889,12 @@ var _ = Describe("Workspace Controller", func() {
 				reconciler.Recorder = recorder
 				harborFake.failedMembers = []harbor.MemberFailure{{
 					Operation: harbor.OperationAdd,
-					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
-					Err:       fmt.Errorf("adding group %q: adding project member: unexpected status 500", editGroup),
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroupID, RoleID: harbor.RoleDeveloper},
+					Err:       fmt.Errorf("adding group %q: adding project member: unexpected status 500", editGroupID),
 				}, {
 					Operation: harbor.OperationReRole,
-					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
-					Err:       fmt.Errorf("updating group %q: updating project member role: unexpected status 403", viewGroup),
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroupID, RoleID: harbor.RoleGuest},
+					Err:       fmt.Errorf("updating group %q: updating project member role: unexpected status 403", viewGroupID),
 				}}
 
 				reconcileExpectingFailure()
@@ -904,20 +903,20 @@ var _ = Describe("Workspace Controller", func() {
 				var note string
 				Expect(recorder.Events).To(Receive(&note))
 				Expect(note).To(HavePrefix("Warning HarborMembersFailed "))
-				Expect(note).To(ContainSubstring(fmt.Sprintf("adding group %q: adding project member: unexpected status 500", editGroup)))
-				Expect(note).To(ContainSubstring(fmt.Sprintf("updating group %q: updating project member role: unexpected status 403", viewGroup)))
+				Expect(note).To(ContainSubstring(fmt.Sprintf("adding group %q: adding project member: unexpected status 500", editGroupID)))
+				Expect(note).To(ContainSubstring(fmt.Sprintf("updating group %q: updating project member role: unexpected status 403", viewGroupID)))
 			})
 
 			It("should say what access each failed member has, and who is still awaited", func() {
 				harborFake.missingUsers = []string{adminUser}
 				harborFake.failedMembers = []harbor.MemberFailure{{
 					Operation: harbor.OperationAdd,
-					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
-					Err:       fmt.Errorf("adding group %q: adding project member: unexpected status 500", editGroup),
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroupID, RoleID: harbor.RoleDeveloper},
+					Err:       fmt.Errorf("adding group %q: adding project member: unexpected status 500", editGroupID),
 				}, {
 					Operation: harbor.OperationReRole,
-					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
-					Err:       fmt.Errorf("updating group %q: updating project member role: unexpected status 500", viewGroup),
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroupID, RoleID: harbor.RoleGuest},
+					Err:       fmt.Errorf("updating group %q: updating project member role: unexpected status 500", viewGroupID),
 				}, {
 					Operation: harbor.OperationRemove,
 					Member:    harbor.ProjectMember{Kind: harbor.MemberUser, Name: "left-the-team", RoleID: harbor.RoleDeveloper},
@@ -934,22 +933,22 @@ var _ = Describe("Workspace Controller", func() {
 					`Failed to remove these Harbor project members, they may still have access, retrying: user "left-the-team". `+
 						`Failed to change the role of these Harbor project members, they may still have the old role, retrying: group %q. `+
 						`Failed to add these Harbor project members, retrying: group %q. `+
-						`Waiting for Harbor users to be provisioned: admin-user`, viewGroup, editGroup)))
+						`Waiting for Harbor users to be provisioned: admin-user`, viewGroupID, editGroupID)))
 			})
 
 			It("should report an operation it has no sentence for after the others", func() {
 				harborFake.failedMembers = []harbor.MemberFailure{{
 					Operation: "archive",
-					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroup, RoleID: harbor.RoleDeveloper},
-					Err:       fmt.Errorf("archiving group %q: unexpected status 500", editGroup),
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: editGroupID, RoleID: harbor.RoleDeveloper},
+					Err:       fmt.Errorf("archiving group %q: unexpected status 500", editGroupID),
 				}, {
 					Operation: harbor.OperationAdd,
-					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroup, RoleID: harbor.RoleGuest},
-					Err:       fmt.Errorf("adding group %q: unexpected status 500", viewGroup),
+					Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: viewGroupID, RoleID: harbor.RoleGuest},
+					Err:       fmt.Errorf("adding group %q: unexpected status 500", viewGroupID),
 				}}
 
 				_, err := reconciler.Reconcile(ctx, reconcile.Request{Name: resourceName})
-				Expect(err).To(MatchError(ContainSubstring(fmt.Sprintf("archiving group %q: unexpected status 500", editGroup))))
+				Expect(err).To(MatchError(ContainSubstring(fmt.Sprintf("archiving group %q: unexpected status 500", editGroupID))))
 
 				fetchResource(workspace, resourceName, "")
 				readyCond := apimeta.FindStatusCondition(workspace.Status.Conditions, ws.ConditionTypeReady)
@@ -958,7 +957,7 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(readyCond.Reason).To(Equal("HarborMembersFailed"))
 				Expect(readyCond.Message).To(Equal(fmt.Sprintf(
 					`Failed to add these Harbor project members, retrying: group %q. `+
-						`Failed to sync these Harbor project members, retrying: group %q`, viewGroup, editGroup)))
+						`Failed to sync these Harbor project members, retrying: group %q`, viewGroupID, editGroupID)))
 			})
 
 			manyNames := func() []string {
@@ -1012,7 +1011,7 @@ var _ = Describe("Workspace Controller", func() {
 				recorder := events.NewFakeRecorder(10)
 				reconciler.Recorder = recorder
 				harborAnswer := strings.Repeat("é", 256)
-				for _, name := range []string{adminGroup, editGroup, viewGroup} {
+				for _, name := range []string{adminGroupID, editGroupID, viewGroupID} {
 					harborFake.failedMembers = append(harborFake.failedMembers, harbor.MemberFailure{
 						Operation: harbor.OperationAdd,
 						Member:    harbor.ProjectMember{Kind: harbor.MemberGroup, Name: name, RoleID: harbor.RoleGuest},
@@ -1034,7 +1033,7 @@ var _ = Describe("Workspace Controller", func() {
 				Expect(len(note)).To(BeNumerically("<=", 1024))
 				Expect(utf8.ValidString(note)).To(BeTrue(), "the cut must not split a character")
 				Expect(note).To(ContainSubstring(`removing group "ex-team": unexpected status 403`))
-				Expect(note).To(ContainSubstring(fmt.Sprintf("adding group %q: unexpected status 500", adminGroup)))
+				Expect(note).To(ContainSubstring(fmt.Sprintf("adding group %q: unexpected status 500", adminGroupID)))
 			})
 
 			Context("and a later step fails too", func() {
@@ -1165,7 +1164,7 @@ var _ = Describe("Workspace Controller", func() {
 			keepOnlyTheEditGroup := func() {
 				fetchResource(workspace, resourceName, "")
 				workspace.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
-					{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
+					{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit},
 				}
 				Expect(k8sClient.Update(ctx, workspace)).To(Succeed())
 			}
@@ -1185,7 +1184,7 @@ var _ = Describe("Workspace Controller", func() {
 			It("should revoke a removed group in the cluster while Harbor's member list cannot be read", func() {
 				fullyReconcile()
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
-					userSubject(adminUser), groupSubject(adminGroup)))
+					userSubject(adminUser), groupSubject(adminGroupID)))
 
 				harborFake.membersErr = goerrors.New("listing project members: unexpected status 503")
 				keepOnlyTheEditGroup()
@@ -1222,7 +1221,7 @@ var _ = Describe("Workspace Controller", func() {
 			It("should revoke a removed group in the cluster while the Harbor credentials Secret is missing", func() {
 				fullyReconcile()
 				Expect(roleBindingSubjects(tenantv1alpha1.MemberRoleAdmin)).To(ConsistOf(
-					userSubject(adminUser), groupSubject(adminGroup)))
+					userSubject(adminUser), groupSubject(adminGroupID)))
 
 				By("Taking the operator's Harbor Secret away, for this spec only")
 				var secret corev1.Secret
@@ -1279,7 +1278,7 @@ var _ = Describe("Workspace Controller", func() {
 
 				executeReconcile()
 
-				Expect(harborFake.desiredMembers).To(ContainElement(HaveField("Name", editGroup)))
+				Expect(harborFake.desiredMembers).To(ContainElement(HaveField("Name", editGroupID)))
 				fetchResource(workspace, resourceName, "")
 				Expect(workspace.Generation).To(BeNumerically(">", reconciledGeneration))
 				Expect(workspace.Status.ObservedGeneration).To(Equal(reconciledGeneration))

@@ -293,9 +293,9 @@ func newGroupAdminAdmissionContext(user authenticationv1.UserInfo) context.Conte
 
 var _ = Describe("Workspace Validator group admins", func() {
 	const (
-		adminGroup = "0b9d2c4e-51f7-4a86-9d3b-7e2a1c6f8d05"
-		editGroup  = "3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c"
-		viewGroup  = "c81e7a90-2d6b-4f13-8b4a-95d0e3f7a162"
+		adminGroupID = "0b9d2c4e-51f7-4a86-9d3b-7e2a1c6f8d05"
+		editGroupID  = "3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c"
+		viewGroupID  = "c81e7a90-2d6b-4f13-8b4a-95d0e3f7a162"
 	)
 
 	var (
@@ -314,18 +314,18 @@ var _ = Describe("Workspace Validator group admins", func() {
 					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
 				},
 				Groups: []tenantv1alpha1.WorkspaceGroup{
-					{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
+					{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit},
 				},
 			},
 		}
-		dave = authenticationv1.UserInfo{Username: "dave", Groups: []string{editGroup}}
+		dave = authenticationv1.UserInfo{Username: "dave", Groups: []string{editGroupID}}
 	})
 
 	It("should let a member of an admin group update and delete the workspace", func() {
 		oldWs.Spec.Groups[0].Role = tenantv1alpha1.MemberRoleAdmin
 		newWs := oldWs.DeepCopy()
 		newWs.Spec.Groups = append(newWs.Spec.Groups, tenantv1alpha1.WorkspaceGroup{
-			Subject: viewGroup, Role: tenantv1alpha1.MemberRoleView,
+			Subject: viewGroupID, Role: tenantv1alpha1.MemberRoleView,
 		})
 
 		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(dave), oldWs, newWs)
@@ -344,10 +344,10 @@ var _ = Describe("Workspace Validator group admins", func() {
 	})
 
 	It("should deny adding the caller's own group as admin", func() {
-		dave.Groups = []string{adminGroup}
+		dave.Groups = []string{adminGroupID}
 		newWs := oldWs.DeepCopy()
 		newWs.Spec.Groups = append(newWs.Spec.Groups, tenantv1alpha1.WorkspaceGroup{
-			Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin,
+			Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin,
 		})
 
 		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(dave), oldWs, newWs)

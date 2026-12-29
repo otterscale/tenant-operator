@@ -341,15 +341,15 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 						{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "admin-user"},
 					},
 					Groups: []tenantv1alpha1.WorkspaceGroup{
-						{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
-						{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
+						{Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin},
+						{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit},
 					},
 				},
 			}
 			Expect(k8sClient.Create(ctx, workspace)).To(Succeed())
 
-			groupAdminClient = createImpersonatedClient("dave", []string{"system:authenticated", adminGroup})
-			groupEditorClient = createImpersonatedClient("dave", []string{"system:authenticated", editGroup})
+			groupAdminClient = createImpersonatedClient("dave", []string{"system:authenticated", adminGroupID})
+			groupEditorClient = createImpersonatedClient("dave", []string{"system:authenticated", editGroupID})
 		})
 
 		It("should allow a member of an admin group to update workspace", func() {
@@ -457,9 +457,9 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 
 		It("should accept group ids with any display name, or none", func() {
 			workspace = workspaceWithGroups(
-				tenantv1alpha1.WorkspaceGroup{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
-				tenantv1alpha1.WorkspaceGroup{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit, Name: new("R&D Team/中文_01")},
-				tenantv1alpha1.WorkspaceGroup{Subject: viewGroup, Role: tenantv1alpha1.MemberRoleView, Name: new("")},
+				tenantv1alpha1.WorkspaceGroup{Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin},
+				tenantv1alpha1.WorkspaceGroup{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit, Name: new("R&D Team/中文_01")},
+				tenantv1alpha1.WorkspaceGroup{Subject: viewGroupID, Role: tenantv1alpha1.MemberRoleView, Name: new("")},
 			)
 			Expect(k8sClient.Create(ctx, workspace)).To(Succeed())
 
@@ -471,8 +471,8 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 
 		It("should accept two groups with the same display name", func() {
 			workspace = workspaceWithGroups(
-				tenantv1alpha1.WorkspaceGroup{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit, Name: new("dev-team")},
-				tenantv1alpha1.WorkspaceGroup{Subject: viewGroup, Role: tenantv1alpha1.MemberRoleView, Name: new("dev-team")},
+				tenantv1alpha1.WorkspaceGroup{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit, Name: new("dev-team")},
+				tenantv1alpha1.WorkspaceGroup{Subject: viewGroupID, Role: tenantv1alpha1.MemberRoleView, Name: new("dev-team")},
 			)
 			Expect(k8sClient.Create(ctx, workspace)).To(Succeed())
 		})
@@ -482,7 +482,7 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 		DescribeTable("should reject a group subject that is not a group id, naming the entry and what to enter",
 			func(subject string) {
 				workspace = workspaceWithGroups(
-					tenantv1alpha1.WorkspaceGroup{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
+					tenantv1alpha1.WorkspaceGroup{Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin},
 					tenantv1alpha1.WorkspaceGroup{Subject: subject, Role: tenantv1alpha1.MemberRoleView, Name: new("dev-team")},
 				)
 				err := k8sClient.Create(ctx, workspace)
@@ -493,22 +493,22 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 			Entry("the cluster's superuser group", "system:masters"),
 			Entry("the cluster's group of everyone signed in", "system:authenticated"),
 			Entry("a client role as the cluster knows it", "oidc:admin"),
-			Entry("a group id with the client role prefix", "oidc:"+editGroup),
+			Entry("a group id with the client role prefix", "oidc:"+editGroupID),
 			Entry("a group name", "dev-team"),
 			Entry("a group path", "/dev-team"),
 			Entry("the longest name Keycloak accepts", strings.Repeat("g", 255)),
-			Entry("an uppercase id", strings.ToUpper(editGroup)),
-			Entry("an id without hyphens", strings.ReplaceAll(editGroup, "-", "")),
-			Entry("an id with more after it", editGroup+"0"),
-			Entry("an id with more before it", "0"+editGroup),
-			Entry("an id with a trailing newline", editGroup+"\n"),
-			Entry("an id on the second line", "system:masters\n"+editGroup),
+			Entry("an uppercase id", strings.ToUpper(editGroupID)),
+			Entry("an id without hyphens", strings.ReplaceAll(editGroupID, "-", "")),
+			Entry("an id with more after it", editGroupID+"0"),
+			Entry("an id with more before it", "0"+editGroupID),
+			Entry("an id with a trailing newline", editGroupID+"\n"),
+			Entry("an id on the second line", "system:masters\n"+editGroupID),
 			Entry("nothing", ""),
 		)
 
 		It("should reject an update that turns a group id into something else", func() {
 			workspace = workspaceWithGroups(
-				tenantv1alpha1.WorkspaceGroup{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
+				tenantv1alpha1.WorkspaceGroup{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit},
 			)
 			Expect(k8sClient.Create(ctx, workspace)).To(Succeed())
 
@@ -521,8 +521,8 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 
 		It("should reject a group role other than admin, edit or view, naming the entry", func() {
 			workspace = workspaceWithGroups(
-				tenantv1alpha1.WorkspaceGroup{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
-				tenantv1alpha1.WorkspaceGroup{Subject: editGroup, Role: "owner"},
+				tenantv1alpha1.WorkspaceGroup{Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin},
+				tenantv1alpha1.WorkspaceGroup{Subject: editGroupID, Role: "owner"},
 			)
 			err := k8sClient.Create(ctx, workspace)
 			Expect(err).To(HaveOccurred())
@@ -549,24 +549,24 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 
 		It("should reject a group id listed twice whatever the names are, naming the duplicate", func() {
 			workspace = workspaceWithGroups(
-				tenantv1alpha1.WorkspaceGroup{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit, Name: new("dev-team")},
-				tenantv1alpha1.WorkspaceGroup{Subject: editGroup, Role: tenantv1alpha1.MemberRoleView, Name: new("auditors")},
+				tenantv1alpha1.WorkspaceGroup{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit, Name: new("dev-team")},
+				tenantv1alpha1.WorkspaceGroup{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleView, Name: new("auditors")},
 			)
 			err := k8sClient.Create(ctx, workspace)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.groups[1]"))
 			Expect(err.Error()).To(ContainSubstring("Duplicate value"))
-			Expect(err.Error()).To(ContainSubstring(editGroup))
+			Expect(err.Error()).To(ContainSubstring(editGroupID))
 		})
 
 		It("should reject an update that lists a group id twice", func() {
 			workspace = workspaceWithGroups(
-				tenantv1alpha1.WorkspaceGroup{Subject: editGroup, Role: tenantv1alpha1.MemberRoleEdit},
+				tenantv1alpha1.WorkspaceGroup{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit},
 			)
 			Expect(k8sClient.Create(ctx, workspace)).To(Succeed())
 
 			workspace.Spec.Groups = append(workspace.Spec.Groups,
-				tenantv1alpha1.WorkspaceGroup{Subject: editGroup, Role: tenantv1alpha1.MemberRoleAdmin})
+				tenantv1alpha1.WorkspaceGroup{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleAdmin})
 			err := k8sClient.Update(ctx, workspace)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("Duplicate value"))
@@ -574,7 +574,7 @@ var _ = Describe("Workspace Controller - CEL Validation", func() {
 
 		It("should reject a Workspace whose only admin is a group", func() {
 			workspace = workspaceWithGroups(
-				tenantv1alpha1.WorkspaceGroup{Subject: adminGroup, Role: tenantv1alpha1.MemberRoleAdmin},
+				tenantv1alpha1.WorkspaceGroup{Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin},
 			)
 			workspace.Spec.Members = []tenantv1alpha1.WorkspaceMember{
 				{Role: tenantv1alpha1.MemberRoleView, Subject: "view-user"},
