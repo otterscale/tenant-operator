@@ -114,6 +114,12 @@ rules:
 - apiGroups:
   - tenant.otterscale.io
   resources:
+  - workspaces/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - tenant.otterscale.io
+  resources:
   - workspaces/status
   verbs:
   - get

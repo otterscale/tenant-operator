@@ -78,6 +78,10 @@ func (r *WorkspaceReconciler) harborClient(creds *workspace.HarborCredentials) h
 
 // +kubebuilder:rbac:groups=tenant.otterscale.io,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=tenant.otterscale.io,resources=workspaces/status,verbs=get;update;patch
+// SetControllerReference sets blockOwnerDeletion on what the operator creates for
+// a Workspace, which OpenShift's OwnerReferencesPermissionEnforcement admits only
+// from a caller that may update the Workspace's finalizers:
+// +kubebuilder:rbac:groups=tenant.otterscale.io,resources=workspaces/finalizers,verbs=update
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=namespaces;resourcequotas;limitranges,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
