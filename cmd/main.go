@@ -27,6 +27,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -40,6 +41,7 @@ import (
 
 	"github.com/otterscale/tenant-operator/internal/controller"
 	webhookv1alpha1 "github.com/otterscale/tenant-operator/internal/webhook/v1alpha1"
+	"github.com/otterscale/tenant-operator/internal/workspace"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -172,11 +174,24 @@ func main() {
 		os.Exit(1)
 	}
 
+	disc, err := discovery.NewDiscoveryClientForConfig(mgr.GetConfig())
+	if err != nil {
+		setupLog.Error(err, "Failed to create discovery client")
+		os.Exit(1)
+	}
+	modelServiceMonitor, err := workspace.NeedsModelServiceMonitor(disc)
+	if err != nil {
+		setupLog.Error(err, "Failed to discover the cluster's monitoring")
+		os.Exit(1)
+	}
+	setupLog.Info("Model ServiceMonitor per workspace", "enabled", modelServiceMonitor)
+
 	if err := (&controller.WorkspaceReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Version:  version,
-		Recorder: mgr.GetEventRecorder("tenant.otterscale.io/workspace-controller"),
+		Client:              mgr.GetClient(),
+		Scheme:              mgr.GetScheme(),
+		Version:             version,
+		Recorder:            mgr.GetEventRecorder("tenant.otterscale.io/workspace-controller"),
+		ModelServiceMonitor: modelServiceMonitor,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "Workspace")
 		os.Exit(1)

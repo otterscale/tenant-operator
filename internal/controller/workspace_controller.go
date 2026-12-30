@@ -63,6 +63,10 @@ type WorkspaceReconciler struct {
 	Version  string
 	Recorder events.EventRecorder
 
+	// ModelServiceMonitor makes each workspace a ServiceMonitor of its models
+	// (workspace.NeedsModelServiceMonitor).
+	ModelServiceMonitor bool
+
 	// NewHarborClient defaults to harbor.NewClient when unset; tests substitute a
 	// fake so reconciliation can run without a Harbor server.
 	NewHarborClient func(baseURL, username, password string) harbor.Client
@@ -97,6 +101,7 @@ func (r *WorkspaceReconciler) harborClient(creds *workspace.HarborCredentials) h
 // writes none, so no create/update/delete here:
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=helmrepositories,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=monitoring.coreos.com,resources=servicemonitors,verbs=get;list;watch;create;update;patch;delete
 
 // missingHarborMembersRequeue bounds how long a member waits to be added after
 // Harbor provisions their user on first OIDC login.
@@ -188,6 +193,9 @@ func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv
 		return nil, err
 	}
 	if err := workspace.ReconcileNetworkIsolation(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
+		return nil, err
+	}
+	if err := workspace.ReconcileServiceMonitor(ctx, r.Client, r.Scheme, w, r.Version, r.ModelServiceMonitor); err != nil {
 		return nil, err
 	}
 	return missingHarborMembers, nil
