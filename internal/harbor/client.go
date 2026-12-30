@@ -284,6 +284,9 @@ func (m ProjectMember) String() string {
 // memberPageSize is the largest page Harbor's member list serves.
 const memberPageSize = 100
 
+// listProjectMembers reads the list page by page. A member removed in Harbor
+// between two pages moves a later one past the reader, so that one stays as it is
+// until the next reconcile.
 func (c *httpClient) listProjectMembers(ctx context.Context, basePath string) ([]existingMember, error) {
 	var all []existingMember
 	for page := 1; ; page++ {
