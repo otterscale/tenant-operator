@@ -22,8 +22,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// MemberRole determines the RBAC permissions a member is granted in the target
-// namespace.
+// MemberRole determines the RBAC permissions a member or group is granted in
+// the workspace namespace.
 //
 // Each role name is also the ClusterRole bound in the workspace namespace, so
 // adding a role means updating three places that cannot be derived from these
@@ -50,7 +50,7 @@ func AllMemberRoles() []MemberRole {
 
 // WorkspaceMember defines a single member entity associated with a workspace.
 type WorkspaceMember struct {
-	// Role defines the authorization level (Admin, Edit, View).
+	// Role defines the authorization level (admin, edit, view).
 	// +required
 	Role MemberRole `json:"role"`
 
@@ -71,6 +71,35 @@ type WorkspaceMember struct {
 	// rather than a human user.
 	// +optional
 	ServiceAccount bool `json:"serviceAccount,omitempty"`
+}
+
+// WorkspaceGroup grants a role to everyone who belongs to a group.
+type WorkspaceGroup struct {
+	// The format is a CEL rule rather than a Pattern because only a rule can say
+	// in its error what to enter. A rule needs a MaxLength here and a MaxItems on
+	// Groups to stay within the API server's cost limit. 255 is Keycloak's limit
+	// on a group name, so a name entered by mistake gets the rule's error too.
+	//
+	// Nothing else checks the format, and the API server does not check a stored
+	// subject again: one that got in without the rule would be bound as it is.
+
+	// Subject is the id Keycloak gave the group, a lowercase UUID. It is used
+	// directly as the Kubernetes RBAC Subject and as the name of the group member
+	// in Harbor, so the access stays when the group is renamed. The id is not
+	// checked against Keycloak, so one nobody belongs to grants nothing.
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:XValidation:rule="self.matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')",message="group subject must be the id of a Keycloak group, a lowercase UUID such as 3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c, not its name"
+	// +required
+	Subject string `json:"subject"`
+
+	// Role defines the authorization level (admin, edit, view).
+	// +required
+	Role MemberRole `json:"role"`
+
+	// Name is the human-readable display name of the group. It has no effect on
+	// access.
+	// +optional
+	Name *string `json:"name,omitempty"`
 }
 
 // NetworkIsolationSpec configures the workspace's ingress restrictions, enforced
@@ -95,8 +124,8 @@ type NetworkIsolationSpec struct {
 	AllowedNamespaces []string `json:"allowedNamespaces,omitempty"`
 }
 
-// WorkspaceSpec defines the desired state of the Workspace: its members,
-// resource constraints and network security settings.
+// WorkspaceSpec defines the desired state of the Workspace: its members and
+// groups, resource constraints and network security settings.
 type WorkspaceSpec struct {
 	// Namespace is the Kubernetes Namespace created for this workspace, and must
 	// be unique across all Workspaces.
@@ -114,6 +143,15 @@ type WorkspaceSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self.exists(u, u.role == 'admin')",message="at least one workspace member must have role 'admin'"
 	// +required
 	Members []WorkspaceMember `json:"members"`
+
+	// Groups is the list of groups granted access to this workspace, in addition
+	// to Members. Each subject may appear only once. A group with the admin role
+	// does not count as the admin that Members must include.
+	// +listType=map
+	// +listMapKey=subject
+	// +kubebuilder:validation:MaxItems=256
+	// +optional
+	Groups []WorkspaceGroup `json:"groups,omitempty"`
 
 	// ResourceQuota defines the resource constraints applied to the namespace.
 	// +optional
@@ -160,7 +198,8 @@ type WorkspaceStatus struct {
 	// +optional
 	LimitRangeRef *ResourceReference `json:"limitRangeRef,omitempty"`
 
-	// RoleBindingRefs references the RBAC RoleBindings created for the members.
+	// RoleBindingRefs references the RBAC RoleBindings created for the members
+	// and groups.
 	// +listType=map
 	// +listMapKey=name
 	// +optional

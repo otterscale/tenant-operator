@@ -29,31 +29,57 @@ import (
 	tenantv1alpha1 "github.com/otterscale/tenant-operator/api/v1alpha1"
 )
 
-// ReconcileRoleBindings groups members by role and creates the necessary bindings.
-func ReconcileRoleBindings(ctx context.Context, c client.Client, scheme *runtime.Scheme, w *tenantv1alpha1.Workspace, version string) error {
-	membersByRole := make(map[tenantv1alpha1.MemberRole][]tenantv1alpha1.WorkspaceMember)
+func roleSubjects(w *tenantv1alpha1.Workspace) map[tenantv1alpha1.MemberRole][]rbacv1.Subject {
+	subjectsByRole := make(map[tenantv1alpha1.MemberRole][]rbacv1.Subject)
 	for _, member := range w.Spec.Members {
-		membersByRole[member.Role] = append(membersByRole[member.Role], member)
+		subjectsByRole[member.Role] = append(subjectsByRole[member.Role], rbacv1.Subject{
+			Kind:     rbacv1.UserKind,
+			APIGroup: rbacv1.GroupName,
+			Name:     member.Subject,
+		})
 	}
+	for _, group := range w.Spec.Groups {
+		subjectsByRole[group.Role] = append(subjectsByRole[group.Role], rbacv1.Subject{
+			Kind:     rbacv1.GroupKind,
+			APIGroup: rbacv1.GroupName,
+			Name:     group.Subject,
+		})
+	}
+	return subjectsByRole
+}
+
+func HeldRoles(w *tenantv1alpha1.Workspace) []tenantv1alpha1.MemberRole {
+	subjectsByRole := roleSubjects(w)
+	var held []tenantv1alpha1.MemberRole
+	for _, role := range tenantv1alpha1.AllMemberRoles() {
+		if len(subjectsByRole[role]) > 0 {
+			held = append(held, role)
+		}
+	}
+	return held
+}
+
+func ReconcileRoleBindings(ctx context.Context, c client.Client, scheme *runtime.Scheme, w *tenantv1alpha1.Workspace, version string) error {
+	subjectsByRole := roleSubjects(w)
 
 	// Deterministic order.
 	for _, role := range tenantv1alpha1.AllMemberRoles() {
-		if err := reconcileRoleBinding(ctx, c, scheme, w, version, role, membersByRole[role]); err != nil {
+		if err := reconcileRoleBinding(ctx, c, scheme, w, version, role, subjectsByRole[role]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// reconcileRoleBinding binds a role to its members, deleting the binding when
+// reconcileRoleBinding binds a role to its subjects, deleting the binding when
 // the role has none.
-func reconcileRoleBinding(ctx context.Context, c client.Client, scheme *runtime.Scheme, w *tenantv1alpha1.Workspace, version string, role tenantv1alpha1.MemberRole, members []tenantv1alpha1.WorkspaceMember) error {
+func reconcileRoleBinding(ctx context.Context, c client.Client, scheme *runtime.Scheme, w *tenantv1alpha1.Workspace, version string, role tenantv1alpha1.MemberRole, subjects []rbacv1.Subject) error {
 	binding := &rbacv1.RoleBinding{
-		Name:      RoleBindingName + "-" + string(role),
+		Name:      WorkspaceRoleBindingName(role),
 		Namespace: w.Spec.Namespace,
 	}
 
-	if len(members) == 0 {
+	if len(subjects) == 0 {
 		if err := client.IgnoreNotFound(c.Delete(ctx, binding)); err != nil {
 			return fmt.Errorf("deleting RoleBinding for role %q: %w", role, err)
 		}
@@ -62,14 +88,7 @@ func reconcileRoleBinding(ctx context.Context, c client.Client, scheme *runtime.
 
 	op, err := ctrlutil.CreateOrUpdate(ctx, c, binding, func() error {
 		binding.Labels = LabelsForWorkspace(w.Name, version)
-		binding.Subjects = make([]rbacv1.Subject, 0, len(members))
-		for _, m := range members {
-			binding.Subjects = append(binding.Subjects, rbacv1.Subject{
-				Kind:     rbacv1.UserKind,
-				APIGroup: rbacv1.GroupName,
-				Name:     m.Subject,
-			})
-		}
+		binding.Subjects = subjects
 		binding.RoleRef = rbacv1.RoleRef{
 			Kind:     clusterRoleKind,
 			APIGroup: rbacv1.GroupName,

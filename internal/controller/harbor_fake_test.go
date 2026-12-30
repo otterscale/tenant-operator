@@ -31,7 +31,11 @@ import (
 // its "write the image pull Secret" branch.
 type fakeHarborClient struct {
 	// missingUsers drives the HarborMembersPending path.
-	missingUsers []string
+	missingUsers  []string
+	failedMembers []harbor.MemberFailure
+	membersErr    error
+	robotErr      error
+	refreshErr    error
 	// robotExists makes EnsureRobot report the robot as pre-existing, so it
 	// returns no credentials — the state that forces the caller to choose between
 	// leaving the image pull Secret alone and refreshing the secret.
@@ -57,14 +61,20 @@ func (f *fakeHarborClient) EnsureProject(_ context.Context, _ string) error {
 
 func (f *fakeHarborClient) ReconcileProjectMembers(
 	_ context.Context, _ string, desired []harbor.ProjectMember,
-) ([]string, error) {
+) (harbor.MemberSync, error) {
+	if f.membersErr != nil {
+		return harbor.MemberSync{}, f.membersErr
+	}
 	f.desiredMembers = desired
-	return f.missingUsers, nil
+	return harbor.MemberSync{MissingUsers: f.missingUsers, Failed: f.failedMembers}, nil
 }
 
 func (f *fakeHarborClient) EnsureRobot(
 	_ context.Context, projectName, robotName string,
 ) (*harbor.RobotCredentials, error) {
+	if f.robotErr != nil {
+		return nil, f.robotErr
+	}
 	if f.robotExists {
 		return nil, nil
 	}
@@ -78,6 +88,9 @@ func (f *fakeHarborClient) RefreshRobotSecret(
 	_ context.Context, projectName, robotName string,
 ) (*harbor.RobotCredentials, error) {
 	f.refreshes++
+	if f.refreshErr != nil {
+		return nil, f.refreshErr
+	}
 	return &harbor.RobotCredentials{
 		Name: robotFullName(projectName, robotName),
 		// Distinct from the create-path secret, so specs can tell which call the

@@ -18,13 +18,16 @@ package harbor
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -50,13 +53,18 @@ type Client interface {
 	// EnsureProject ensures a Harbor project with the given name exists.
 	EnsureProject(ctx context.Context, projectName string) error
 
-	// ReconcileProjectMembers synchronizes the Harbor project membership to match
-	// desired: adding, re-roling and removing as needed.
+	// ReconcileProjectMembers synchronizes the Harbor project membership, users
+	// and groups alike, to match desired: adding, re-roling and removing as
+	// needed.
 	//
-	// Users Harbor does not have yet (404 on add) are skipped and returned in
-	// missingUsers for a later retry, without aborting the rest of the loop. An
-	// error means an unrecoverable failure.
-	ReconcileProjectMembers(ctx context.Context, projectName string, desired []ProjectMember) (missingUsers []string, err error)
+	// A member that cannot be brought in line does not abort the rest of the
+	// loop: users Harbor does not have yet (404 on add) come back in
+	// MissingUsers, and members whose add, re-role or removal failed in Failed,
+	// both for a later retry. The first request without an answer does end it:
+	// the members still to be changed come back in Failed with that error.
+	// Removals are sent first, then role changes, then additions. An error means
+	// the membership could not be read, so nothing was synced.
+	ReconcileProjectMembers(ctx context.Context, projectName string, desired []ProjectMember) (MemberSync, error)
 
 	// EnsureRobot ensures the project's robot account exists.
 	//
@@ -73,10 +81,42 @@ type Client interface {
 	RefreshRobotSecret(ctx context.Context, projectName string, robotName string) (*RobotCredentials, error)
 }
 
-// ProjectMember represents a desired Harbor project member.
+type MemberKind string
+
+const (
+	MemberUser  MemberKind = "u"
+	MemberGroup MemberKind = "g"
+)
+
+// oidcGroupType is Harbor's group_type for a group it reads from an OIDC token.
+const oidcGroupType = 3
+
+// ProjectMember represents a desired Harbor project member. Harbor tells
+// members apart by kind and name together, so a user and a group may share a
+// name.
 type ProjectMember struct {
-	Username string
-	RoleID   int
+	Kind   MemberKind
+	Name   string
+	RoleID int
+}
+
+type MemberSync struct {
+	MissingUsers []string
+	Failed       []MemberFailure
+}
+
+type MemberOperation string
+
+const (
+	OperationAdd    MemberOperation = "add"
+	OperationReRole MemberOperation = "re-role"
+	OperationRemove MemberOperation = "remove"
+)
+
+type MemberFailure struct {
+	Operation MemberOperation
+	Member    ProjectMember
+	Err       error
 }
 
 // RobotCredentials holds the credentials returned by Harbor for a robot account.
@@ -134,15 +174,136 @@ func (c *httpClient) EnsureProject(ctx context.Context, projectName string) erro
 
 // existingMember represents a member returned by the Harbor API.
 type existingMember struct {
-	ID       int    `json:"id"`
-	RoleID   int    `json:"role_id"`
-	Username string `json:"entity_name"`
+	ID     int        `json:"id"`
+	RoleID int        `json:"role_id"`
+	Kind   MemberKind `json:"entity_type"`
+	Name   string     `json:"entity_name"`
 }
 
-func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName string, desired []ProjectMember) ([]string, error) {
+func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName string, desired []ProjectMember) (MemberSync, error) {
 	basePath := fmt.Sprintf("/api/v2.0/projects/%s/members", projectName)
 
-	resp, err := c.do(ctx, http.MethodGet, basePath, nil)
+	existing, err := c.listProjectMembers(ctx, basePath)
+	if err != nil {
+		return MemberSync{}, err
+	}
+
+	existingByKey := make(map[memberKey]existingMember, len(existing))
+	for _, m := range existing {
+		existingByKey[memberKey{m.Kind, m.Name}] = m
+	}
+
+	// Members leave the lookup as they are found in desired; whatever is left
+	// over is no longer wanted.
+	var toAdd []ProjectMember
+	var toReRole []existingMember
+	for _, d := range desired {
+		key := memberKey{d.Kind, d.Name}
+		cur, ok := existingByKey[key]
+		delete(existingByKey, key)
+		switch {
+		case !ok:
+			toAdd = append(toAdd, d)
+		case cur.RoleID != d.RoleID:
+			cur.RoleID = d.RoleID
+			toReRole = append(toReRole, cur)
+		}
+	}
+	toRemove := slices.SortedFunc(maps.Values(existingByKey), func(a, b existingMember) int {
+		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Name, b.Name))
+	})
+
+	var result MemberSync
+	// While Harbor hangs, every request waits for its own timeout, so none is
+	// sent after the first one without an answer.
+	var unanswered error
+	send := func(operation MemberOperation, action string, member ProjectMember, request func() error) {
+		action = fmt.Sprintf("%s %s", action, member)
+		err := unanswered
+		if err == nil {
+			err = request()
+			// http.Client returns a *url.Error when it gets no usable response: none
+			// at all, or redirects it gives up on.
+			if _, ok := errors.AsType[*url.Error](err); ok {
+				unanswered = fmt.Errorf("not sent, %s got no answer: %w", action, err)
+			}
+		}
+		if err != nil {
+			result.Failed = append(result.Failed, MemberFailure{
+				Operation: operation, Member: member, Err: fmt.Errorf("%s: %w", action, err),
+			})
+		}
+	}
+
+	// Removals go first, so that an addition that never gets an answer cannot
+	// keep a removed member's access alive.
+	for _, m := range toRemove {
+		send(OperationRemove, "removing", m.projectMember(), func() error {
+			return c.deleteProjectMember(ctx, basePath, m.ID)
+		})
+	}
+	for _, m := range toReRole {
+		send(OperationReRole, "updating", m.projectMember(), func() error {
+			return c.updateProjectMember(ctx, basePath, m.ID, m.RoleID)
+		})
+	}
+	for _, m := range toAdd {
+		send(OperationAdd, "adding", m, func() error {
+			err := c.addProjectMember(ctx, basePath, m)
+			if errors.Is(err, ErrUserNotFound) {
+				result.MissingUsers = append(result.MissingUsers, m.Name)
+				return nil
+			}
+			return err
+		})
+	}
+
+	return result, nil
+}
+
+func (m existingMember) projectMember() ProjectMember {
+	return ProjectMember{Kind: m.Kind, Name: m.Name, RoleID: m.RoleID}
+}
+
+type memberKey struct {
+	kind MemberKind
+	name string
+}
+
+func (m ProjectMember) String() string {
+	noun := "member"
+	switch m.Kind {
+	case MemberUser:
+		noun = "user"
+	case MemberGroup:
+		noun = "group"
+	}
+	return fmt.Sprintf("%s %q", noun, m.Name)
+}
+
+// memberPageSize is the largest page Harbor's member list serves.
+const memberPageSize = 100
+
+// listProjectMembers reads the list page by page. A member removed in Harbor
+// between two pages moves a later one past the reader, so that one stays as it is
+// until the next reconcile.
+func (c *httpClient) listProjectMembers(ctx context.Context, basePath string) ([]existingMember, error) {
+	var all []existingMember
+	for page := 1; ; page++ {
+		path := fmt.Sprintf("%s?page=%d&page_size=%d", basePath, page, memberPageSize)
+		members, err := c.listProjectMembersPage(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, members...)
+		if len(members) < memberPageSize {
+			return all, nil
+		}
+	}
+}
+
+func (c *httpClient) listProjectMembersPage(ctx context.Context, path string) ([]existingMember, error) {
+	resp, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("listing project members: %w", err)
 	}
@@ -152,55 +313,29 @@ func (c *httpClient) ReconcileProjectMembers(ctx context.Context, projectName st
 		return nil, c.unexpectedStatus("listing project members", resp)
 	}
 
-	var existing []existingMember
-	if err := json.NewDecoder(resp.Body).Decode(&existing); err != nil {
+	var members []existingMember
+	if err := json.NewDecoder(resp.Body).Decode(&members); err != nil {
 		return nil, fmt.Errorf("decoding project members: %w", err)
 	}
-
-	// Members are removed from this lookup as they are found in desired; whatever
-	// is left over is no longer wanted and gets deleted.
-	existingByName := make(map[string]existingMember, len(existing))
-	for _, m := range existing {
-		existingByName[m.Username] = m
-	}
-
-	var missing []string
-
-	for _, d := range desired {
-		if cur, ok := existingByName[d.Username]; ok {
-			if cur.RoleID != d.RoleID {
-				if err := c.updateProjectMember(ctx, basePath, cur.ID, d.RoleID); err != nil {
-					return nil, fmt.Errorf("updating member %s: %w", d.Username, err)
-				}
-			}
-			delete(existingByName, d.Username)
-		} else {
-			if err := c.addProjectMember(ctx, basePath, d.Username, d.RoleID); err != nil {
-				if errors.Is(err, ErrUserNotFound) {
-					missing = append(missing, d.Username)
-					continue
-				}
-				return nil, fmt.Errorf("adding member %s: %w", d.Username, err)
-			}
-		}
-	}
-
-	for _, cur := range existingByName {
-		if err := c.deleteProjectMember(ctx, basePath, cur.ID); err != nil {
-			return nil, fmt.Errorf("removing member %s: %w", cur.Username, err)
-		}
-	}
-
-	return missing, nil
+	return members, nil
 }
 
-// addProjectMember adds a user to the Harbor project with the given role.
-func (c *httpClient) addProjectMember(ctx context.Context, basePath, username string, roleID int) error {
+func (c *httpClient) addProjectMember(ctx context.Context, basePath string, member ProjectMember) error {
 	body := map[string]any{
-		"role_id": roleID,
-		"member_user": map[string]string{
-			"username": username,
-		},
+		"role_id": member.RoleID,
+	}
+	switch member.Kind {
+	case MemberUser:
+		body["member_user"] = map[string]string{
+			"username": member.Name,
+		}
+	case MemberGroup:
+		body["member_group"] = map[string]any{
+			"group_name": member.Name,
+			"group_type": oidcGroupType,
+		}
+	default:
+		return fmt.Errorf("unknown member kind %q", member.Kind)
 	}
 	resp, err := c.doJSON(ctx, http.MethodPost, basePath, body)
 	if err != nil {
@@ -208,12 +343,13 @@ func (c *httpClient) addProjectMember(ctx context.Context, basePath, username st
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	switch resp.StatusCode {
-	case http.StatusCreated, http.StatusConflict:
+	switch {
+	case resp.StatusCode == http.StatusCreated, resp.StatusCode == http.StatusConflict:
 		return nil
-	case http.StatusNotFound:
-		// The user has not been provisioned yet — Harbor creates users on first
-		// OIDC login. The sentinel lets callers skip-and-retry.
+	// The user has not been provisioned yet — Harbor creates users on first OIDC
+	// login. The sentinel lets callers skip-and-retry. Groups are created on the
+	// spot, so for them a 404 is a real failure.
+	case resp.StatusCode == http.StatusNotFound && member.Kind == MemberUser:
 		return ErrUserNotFound
 	default:
 		return c.unexpectedStatus("adding project member", resp)
@@ -247,7 +383,7 @@ func (c *httpClient) deleteProjectMember(ctx context.Context, basePath string, m
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
 		return c.unexpectedStatus("removing project member", resp)
 	}
 	return nil
@@ -486,5 +622,5 @@ func (c *httpClient) doJSON(ctx context.Context, method, path string, body any) 
 // unexpectedStatus returns an error with the response status and body snippet.
 func (c *httpClient) unexpectedStatus(operation string, resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return fmt.Errorf("%s: unexpected status %d: %s", operation, resp.StatusCode, string(body))
+	return fmt.Errorf("%s: unexpected status %d: %s", operation, resp.StatusCode, bytes.TrimSpace(body))
 }

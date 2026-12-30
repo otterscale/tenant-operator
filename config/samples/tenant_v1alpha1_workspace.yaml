@@ -15,16 +15,24 @@ spec:
   # "admin" role, otherwise the resource is rejected at admission.
   members:
     - role: admin
-      subject: alice@example.com
+      subject: alice
       name: Alice
     - role: edit
-      subject: bob@example.com
+      subject: bob
       name: Bob
-      # Harbor project member identity, set only when it differs from subject.
-      username: bob
     - role: view
-      subject: system:serviceaccount:ci:reporter
+      subject: service-account-ci-reporter
       serviceAccount: true
+
+  # Optional. Groups granted access to the workspace. The subject is the id
+  # Keycloak gave the group, a lowercase UUID, and never its name: the id stays
+  # the same when the group is renamed. The name is only for display. Subjects
+  # are not checked against Keycloak, and each one may appear only once. Group
+  # admins do not count toward the required admin member above.
+  groups:
+    - subject: 3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c
+      role: edit
+      name: dev-team
 
   # Optional. Compute constraints applied to the workspace namespace.
   resourceQuota:

@@ -23,6 +23,7 @@ import (
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/validate/content"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -50,7 +51,7 @@ func AuthorizeCreation(ctx context.Context, c client.Client, userInfo authentica
 
 	ok, err := hasClusterWideAccess(ctx, c, userInfo)
 	if err != nil {
-		return fmt.Errorf("failed to check cluster-wide access: %w", err)
+		return err
 	}
 	if ok {
 		return nil
@@ -66,10 +67,12 @@ func AuthorizeCreation(ctx context.Context, c client.Client, userInfo authentica
 // Allowed callers, checked cheapest-first:
 //   - Members of a privileged group
 //   - A member whose role is "admin" in the old spec
+//   - A user in a group whose role is "admin" in the old spec (see isWorkspaceGroupAdmin)
 //   - A user the cluster authorizer grants cluster-wide access (see hasClusterWideAccess)
 //
-// The operator itself needs no exemption: it only patches the workspaces/status
-// subresource, which this webhook does not intercept.
+// The operator itself gets no exemption: its patches of the workspaces/status
+// subresource do not reach this webhook, but its update that backfills the
+// namespace label does and is checked like any other caller's.
 func AuthorizeModification(ctx context.Context, c client.Client, userInfo authenticationv1.UserInfo, workspace *tenantv1alpha1.Workspace) error {
 	if inPrivilegedGroup(userInfo) {
 		return nil
@@ -79,15 +82,19 @@ func AuthorizeModification(ctx context.Context, c client.Client, userInfo authen
 		return nil
 	}
 
+	if isWorkspaceGroupAdmin(userInfo.Groups, workspace) {
+		return nil
+	}
+
 	ok, err := hasClusterWideAccess(ctx, c, userInfo)
 	if err != nil {
-		return fmt.Errorf("failed to check cluster-wide access: %w", err)
+		return err
 	}
 	if ok {
 		return nil
 	}
 
-	return fmt.Errorf("only users with the 'admin' role defined in this workspace can modify or delete it")
+	return fmt.Errorf("only users with the 'admin' role defined in this workspace, as a member or through a group, can modify or delete it")
 }
 
 // hasClusterWideAccess reports whether the cluster authorizer grants the user
@@ -119,7 +126,9 @@ func hasClusterWideAccess(ctx context.Context, c client.Client, userInfo authent
 		},
 	}
 	if err := c.Create(ctx, review); err != nil {
-		return false, err
+		// The admission handler answers with the first Kubernetes API error inside
+		// an error and drops the text around it, so the whole text goes into one.
+		return false, apierrors.NewInternalError(fmt.Errorf("failed to check cluster-wide access: %w", err))
 	}
 	return review.Status.Allowed, nil
 }
@@ -155,6 +164,15 @@ func ValidateWorkspaceName(name string) error {
 		return fmt.Errorf("workspace metadata.name must be no more than %d bytes", content.LabelValueMaxLength)
 	}
 	return nil
+}
+
+func isWorkspaceGroupAdmin(groups []string, workspace *tenantv1alpha1.Workspace) bool {
+	for _, g := range workspace.Spec.Groups {
+		if g.Role == tenantv1alpha1.MemberRoleAdmin && slices.Contains(groups, g.Subject) {
+			return true
+		}
+	}
+	return false
 }
 
 func isWorkspaceAdmin(username string, workspace *tenantv1alpha1.Workspace) bool {

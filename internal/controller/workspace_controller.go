@@ -94,8 +94,10 @@ func (r *WorkspaceReconciler) harborClient(creds *workspace.HarborCredentials) h
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=helmrepositories,verbs=get;list;watch;create;update;patch;delete
 
-// missingHarborMembersRequeue bounds how long a member waits to be added after
-// Harbor provisions their user on first OIDC login.
+const reasonHarborMembersFailed = "HarborMembersFailed"
+
+// missingHarborMembersRequeue is how long a reconcile without failed members
+// waits before it looks again for users Harbor provisions on first OIDC login.
 const missingHarborMembersRequeue = 5 * time.Minute
 
 // Reconcile runs the level-triggered flow: Fetch -> Domain Sync -> Status Update.
@@ -129,70 +131,82 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, nil
 	}
 
-	missingHarborMembers, err := r.reconcileResources(ctx, &w)
+	harborMembers, err := r.reconcileResources(ctx, &w)
 	if err != nil {
-		return r.handleReconcileError(ctx, &w, err)
+		return r.handleReconcileError(ctx, &w, harborMembers, err)
 	}
 
-	if err := r.updateStatus(ctx, &w, missingHarborMembers); err != nil {
-		return ctrl.Result{}, err
+	statusErr := r.updateStatus(ctx, &w, harborMembers)
+	if len(harborMembers.Failed) > 0 {
+		err := harborMembersError(harborMembers.Failed)
+		r.eventf(&w, corev1.EventTypeWarning, reasonHarborMembersFailed, err.Error())
+		return ctrl.Result{}, errors.Join(statusErr, err)
+	}
+	if statusErr != nil {
+		return ctrl.Result{}, statusErr
 	}
 
-	// There is no watch on Harbor users, so a timed requeue is the only way
-	// pending members get picked up without a spec change.
-	if len(missingHarborMembers) > 0 {
+	// There is no watch on Harbor users, so without a spec change pending members
+	// are picked up by a timed requeue, or by the retry above when others failed.
+	if len(harborMembers.MissingUsers) > 0 {
 		return ctrl.Result{RequeueAfter: missingHarborMembersRequeue}, nil
 	}
 
 	return ctrl.Result{}, nil
 }
 
-// reconcileResources orchestrates the domain-level resource sync in order.
-// Returns the members whose Harbor user accounts do not yet exist.
-func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv1alpha1.Workspace) ([]string, error) {
+// reconcileResources orchestrates the domain-level resource sync in order. When
+// a step after the Harbor member sync fails, its error comes back together with
+// the MemberSync.
+func (r *WorkspaceReconciler) reconcileResources(ctx context.Context, w *tenantv1alpha1.Workspace) (harbor.MemberSync, error) {
 	if err := workspace.ReconcileNamespace(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
+	}
+	if err := workspace.ReconcileRoleBindings(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
+		return harbor.MemberSync{}, err
+	}
+	if err := r.updateRoleBindingRefs(ctx, w); err != nil {
+		return harbor.MemberSync{}, err
 	}
 	// Read per reconcile rather than at startup, so rotating the credentials
 	// takes effect without a restart.
 	creds, err := workspace.OperatorHarborCredentials(ctx, r.Client)
 	if err != nil {
-		return nil, err
+		return harbor.MemberSync{}, err
 	}
-	missingHarborMembers, err := workspace.ReconcileHarbor(
+	harborMembers, err := workspace.ReconcileHarbor(
 		ctx, r.Client, r.Scheme, w, r.Version, r.harborClient(creds), creds.URL)
 	if err != nil {
-		return nil, err
+		return harborMembers, err
 	}
 	if err := workspace.ReconcileHelmRepository(ctx, r.Client, r.Scheme, w, r.Version, creds.URL); err != nil {
-		return nil, err
+		return harborMembers, err
 	}
 
-	if err := workspace.ReconcileRoleBindings(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
-	}
 	if err := workspace.ReconcileServiceAccount(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harborMembers, err
 	}
 	if err := workspace.ReconcileTokenReviewer(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harborMembers, err
 	}
 	if err := workspace.ReconcileResourceQuota(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harborMembers, err
 	}
 	if err := workspace.ReconcileLimitRange(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harborMembers, err
 	}
 	if err := workspace.ReconcileNetworkIsolation(ctx, r.Client, r.Scheme, w, r.Version); err != nil {
-		return nil, err
+		return harborMembers, err
 	}
-	return missingHarborMembers, nil
+	return harborMembers, nil
 }
 
 // handleReconcileError categorizes errors and updates status accordingly.
 // Permanent errors (e.g. namespace conflict) do not requeue, unless the status
 // patch itself fails. Transient errors go back to controller-runtime for backoff.
-func (r *WorkspaceReconciler) handleReconcileError(ctx context.Context, w *tenantv1alpha1.Workspace, err error) (ctrl.Result, error) {
+func (r *WorkspaceReconciler) handleReconcileError(
+	ctx context.Context, w *tenantv1alpha1.Workspace, harborMembers harbor.MemberSync, err error,
+) (ctrl.Result, error) {
 	if _, ok := errors.AsType[*workspace.NamespaceConflictError](err); ok {
 		patchErr := r.setReadyConditionFalse(ctx, w, "NamespaceConflict", err.Error())
 		r.eventf(w, corev1.EventTypeWarning, "NamespaceConflict", err.Error())
@@ -215,10 +229,17 @@ func (r *WorkspaceReconciler) handleReconcileError(ctx context.Context, w *tenan
 	// Transient: surface it on the status, then hand the original error back for
 	// backoff. A failed status patch is dropped deliberately — a retry is already
 	// coming, and reporting the patch error would lose the real failure.
-	_ = r.setReadyConditionFalse(ctx, w, "ReconcileError", err.Error())
-	r.eventf(w, corev1.EventTypeWarning, "ReconcileError", err.Error())
+	message := err.Error()
+	if members := harborMembersMessage(harborMembers); members != "" {
+		message += ". " + members
+	}
+	_ = r.setReadyConditionFalse(ctx, w, "ReconcileError", message)
+	r.eventf(w, corev1.EventTypeWarning, "ReconcileError", message)
 	return ctrl.Result{}, err
 }
+
+// maxEventNoteBytes is the longest event note the API server accepts.
+const maxEventNoteBytes = 1024
 
 // eventf records an event whose note is already assembled.
 //
@@ -226,6 +247,10 @@ func (r *WorkspaceReconciler) handleReconcileError(ctx context.Context, w *tenan
 // straight through would render its %-verbs as %!s(MISSING) — and Harbor error
 // notes carry percent-encoded response bodies. Hence the %s placeholder.
 func (r *WorkspaceReconciler) eventf(w *tenantv1alpha1.Workspace, eventType, reason, message string) {
+	if len(message) > maxEventNoteBytes {
+		const ellipsis = "..."
+		message = strings.ToValidUTF8(message[:maxEventNoteBytes-len(ellipsis)], "") + ellipsis
+	}
 	r.Recorder.Eventf(w, nil, eventType, reason, "Reconcile", "%s", message)
 }
 
@@ -347,7 +372,7 @@ func (r *WorkspaceReconciler) enqueueAllWorkspacesIf(matches func(client.Object)
 		if !matches(obj) {
 			return nil
 		}
-		return r.allWorkspaceRequests(ctx)
+		return r.allWorkspaceRequests(ctx, obj)
 	}
 }
 
@@ -402,9 +427,12 @@ func operatorSecretChangedPredicate() predicate.Funcs {
 
 // allWorkspaceRequests enqueues every Workspace, for watches on operator-wide
 // inputs where a single change affects all workspaces alike.
-func (r *WorkspaceReconciler) allWorkspaceRequests(ctx context.Context) []reconcile.Request {
+func (r *WorkspaceReconciler) allWorkspaceRequests(ctx context.Context, changed client.Object) []reconcile.Request {
 	var wsList tenantv1alpha1.WorkspaceList
 	if err := r.List(ctx, &wsList); err != nil {
+		log.FromContext(ctx).Error(err,
+			"Failed to list Workspaces after an operator-wide change; they keep the old value until their next reconcile",
+			"namespace", changed.GetNamespace(), "name", changed.GetName())
 		return nil
 	}
 
@@ -417,31 +445,39 @@ func (r *WorkspaceReconciler) allWorkspaceRequests(ctx context.Context) []reconc
 	return requests
 }
 
+// updateRoleBindingRefs records the RoleBindings as soon as they are synced, so
+// the references stay right when a later step fails.
+func (r *WorkspaceReconciler) updateRoleBindingRefs(ctx context.Context, w *tenantv1alpha1.Workspace) error {
+	roles := workspace.HeldRoles(w)
+	refs := make([]tenantv1alpha1.ResourceReference, 0, len(roles))
+	for _, role := range roles {
+		refs = append(refs, tenantv1alpha1.ResourceReference{
+			Name:      workspace.WorkspaceRoleBindingName(role),
+			Namespace: w.Spec.Namespace,
+		})
+	}
+	if slices.Equal(w.Status.RoleBindingRefs, refs) {
+		return nil
+	}
+
+	// The API server's answer carries the latest spec. It goes into a copy, so
+	// the rest of the reconcile keeps to the spec the RoleBindings came from.
+	patched := w.DeepCopy()
+	patched.Status.RoleBindingRefs = refs
+	if err := r.Status().Patch(ctx, patched, client.MergeFrom(w)); err != nil {
+		return fmt.Errorf("patching Workspace status: %w", err)
+	}
+	w.Status.RoleBindingRefs = refs
+	return nil
+}
+
 // updateStatus computes the status from the observed state and patches it.
-// A non-empty missingHarborMembers sets Ready=False with reason
-// HarborMembersPending so the partial state is visible to users.
-func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha1.Workspace, missingHarborMembers []string) error {
+func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha1.Workspace, harborMembers harbor.MemberSync) error {
 	newStatus := w.Status.DeepCopy()
 	newStatus.ObservedGeneration = w.Generation
 
 	newStatus.NamespaceRef = &tenantv1alpha1.ResourceReference{
 		Name: w.Spec.Namespace,
-	}
-
-	// Deterministic order, to prevent status flapping.
-	rolesInUse := make(map[tenantv1alpha1.MemberRole]bool)
-	for _, m := range w.Spec.Members {
-		rolesInUse[m.Role] = true
-	}
-
-	newStatus.RoleBindingRefs = nil
-	for _, role := range tenantv1alpha1.AllMemberRoles() {
-		if rolesInUse[role] {
-			newStatus.RoleBindingRefs = append(newStatus.RoleBindingRefs, tenantv1alpha1.ResourceReference{
-				Name:      workspace.RoleBindingName + "-" + string(role),
-				Namespace: w.Spec.Namespace,
-			})
-		}
 	}
 
 	if w.Spec.ResourceQuota != nil {
@@ -495,13 +531,13 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 		Message:            "Workspace resources are successfully reconciled",
 		ObservedGeneration: w.Generation,
 	}
-	if len(missingHarborMembers) > 0 {
+	if len(harborMembers.Failed) > 0 || len(harborMembers.MissingUsers) > 0 {
 		readyCondition.Status = metav1.ConditionFalse
 		readyCondition.Reason = "HarborMembersPending"
-		readyCondition.Message = fmt.Sprintf(
-			"Waiting for Harbor users to be provisioned: %s",
-			strings.Join(missingHarborMembers, ", "),
-		)
+		if len(harborMembers.Failed) > 0 {
+			readyCondition.Reason = reasonHarborMembersFailed
+		}
+		readyCondition.Message = harborMembersMessage(harborMembers)
 	}
 	meta.SetStatusCondition(&newStatus.Conditions, readyCondition)
 
@@ -518,9 +554,79 @@ func (r *WorkspaceReconciler) updateStatus(ctx context.Context, w *tenantv1alpha
 			return fmt.Errorf("patching Workspace status: %w", err)
 		}
 		log.FromContext(ctx).Info("Workspace status updated")
-		r.Recorder.Eventf(w, nil, corev1.EventTypeNormal, "Reconciled", "Reconcile",
-			"Workspace resources reconciled for namespace %s", w.Spec.Namespace)
+		if len(harborMembers.Failed) == 0 {
+			r.Recorder.Eventf(w, nil, corev1.EventTypeNormal, "Reconciled", "Reconcile",
+				"Workspace resources reconciled for namespace %s", w.Spec.Namespace)
+		}
 	}
 
 	return nil
+}
+
+// harborMemberFailures lists the kinds of failure in the order they are
+// reported. An event note is cut at maxEventNoteBytes, so failed removals come
+// first: those members may still have access they should have lost.
+var harborMemberFailures = []struct {
+	operation harbor.MemberOperation
+	message   string
+}{
+	{harbor.OperationRemove, "Failed to remove these Harbor project members, they may still have access, retrying: "},
+	{harbor.OperationReRole, "Failed to change the role of these Harbor project members, they may still have the old role, retrying: "},
+	{harbor.OperationAdd, "Failed to add these Harbor project members, retrying: "},
+	{"", "Failed to sync these Harbor project members, retrying: "},
+}
+
+// failuresByKind returns one list for each entry of harborMemberFailures. The
+// last entry takes every operation that has none of its own.
+func failuresByKind(failed []harbor.MemberFailure) [][]harbor.MemberFailure {
+	byKind := make([][]harbor.MemberFailure, len(harborMemberFailures))
+	for _, f := range failed {
+		kind := 0
+		for kind < len(byKind)-1 && harborMemberFailures[kind].operation != f.Operation {
+			kind++
+		}
+		byKind[kind] = append(byKind[kind], f)
+	}
+	return byKind
+}
+
+func harborMembersError(failed []harbor.MemberFailure) error {
+	errs := make([]error, 0, len(failed))
+	for _, f := range slices.Concat(failuresByKind(failed)...) {
+		errs = append(errs, f.Err)
+	}
+	return fmt.Errorf("syncing Harbor project members: %w", errors.Join(errs...))
+}
+
+func harborMembersMessage(harborMembers harbor.MemberSync) string {
+	var sentences []string
+	for kind, failures := range failuresByKind(harborMembers.Failed) {
+		if len(failures) == 0 {
+			continue
+		}
+		names := make([]string, 0, len(failures))
+		for _, f := range failures {
+			names = append(names, f.Member.String())
+		}
+		sentences = append(sentences, harborMemberFailures[kind].message+firstFewNames(names))
+	}
+	if len(harborMembers.MissingUsers) > 0 {
+		sentences = append(sentences,
+			"Waiting for Harbor users to be provisioned: "+firstFewNames(harborMembers.MissingUsers))
+	}
+	return strings.Join(sentences, ". ")
+}
+
+// maxNamesInConditionMessage bounds each list of names in the Ready condition
+// message. The CRD caps a condition message at 32768 characters and a name can
+// be 255 long, so a message naming every member of a large workspace would
+// make the status patch itself fail.
+const maxNamesInConditionMessage = 10
+
+func firstFewNames(names []string) string {
+	if len(names) <= maxNamesInConditionMessage {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%d in all, the first %d: %s", len(names), maxNamesInConditionMessage,
+		strings.Join(names[:maxNamesInConditionMessage], ", "))
 }

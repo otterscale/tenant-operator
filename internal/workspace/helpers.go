@@ -20,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	tenantv1alpha1 "github.com/otterscale/tenant-operator/api/v1alpha1"
 	"github.com/otterscale/tenant-operator/internal/labels"
 )
 
@@ -36,7 +37,6 @@ const (
 	// namePrefix) of the ClusterRole defined in config/rbac/workspace_token_reviewer.yaml.
 	TokenReviewerClusterRoleName = "tenant-workspace-token-reviewer"
 
-	RoleBindingName          = "workspace-role-binding"
 	ResourceQuotaName        = "workspace-resource-quota"
 	LimitRangeName           = "workspace-limit-range"
 	NetworkPolicyName        = "workspace-network-policy"
@@ -62,6 +62,10 @@ const (
 // the workspace namespace's default ServiceAccount create on tokenreviews.
 func TokenReviewerClusterRoleBindingName(workspace string) string {
 	return "workspace-token-reviewer-" + workspace
+}
+
+func WorkspaceRoleBindingName(role tenantv1alpha1.MemberRole) string {
+	return "workspace-role-binding-" + string(role)
 }
 
 // LabelsForWorkspace returns the standard labels for operator-managed resources.

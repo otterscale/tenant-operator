@@ -2,8 +2,10 @@
 # workspace management. RBAC is intentionally broad here because Workspace is
 # cluster-scoped and RBAC cannot distinguish between individual Workspace
 # instances — fine-grained authorization is handled by the validating webhook,
-# which enforces that only workspace admin members can modify or delete a
-# workspace, and respects the per-user quota for creation.
+# which lets only workspace admins, listed as a member or through a group, and
+# users with cluster-wide access modify or delete a workspace. A creator without
+# cluster-wide access must list themselves as an admin member; an admin group is
+# not enough.
 
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

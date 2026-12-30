@@ -18,15 +18,23 @@ package v1alpha1
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"maps"
+	"net/http"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	admissionv1 "k8s.io/api/admission/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	tenantv1alpha1 "github.com/otterscale/tenant-operator/api/v1alpha1"
 	"github.com/otterscale/tenant-operator/internal/workspace"
@@ -110,6 +118,21 @@ var _ = Describe("Workspace Webhook", func() {
 
 			Expect(obj.Labels).To(HaveKeyWithValue(workspace.UserLabelPrefix+"admin-user", "true"))
 			Expect(obj.Labels).To(HaveKeyWithValue(workspace.UserLabelPrefix+"view-user", "true"))
+		})
+
+		It("should not mirror group subjects", func() {
+			const groupID = "3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c"
+			obj.Spec.Members = []tenantv1alpha1.WorkspaceMember{
+				{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "admin-user"},
+			}
+			obj.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+				{Role: tenantv1alpha1.MemberRoleEdit, Subject: groupID},
+			}
+
+			Expect(defaulter.Default(context.Background(), obj)).To(Succeed())
+
+			Expect(obj.Labels).To(HaveKeyWithValue(workspace.UserLabelPrefix+"admin-user", "true"))
+			Expect(obj.Labels).NotTo(HaveKey(workspace.UserLabelPrefix + groupID))
 		})
 
 		It("should remove stale user labels when members are removed", func() {
@@ -263,4 +286,192 @@ var _ = Describe("Workspace Webhook", func() {
 		})
 	})
 
+})
+
+func newAccessReviewDenyingClient() client.Client {
+	s := runtime.NewScheme()
+	Expect(corev1.AddToScheme(s)).To(Succeed())
+	Expect(authorizationv1.AddToScheme(s)).To(Succeed())
+
+	return fake.NewClientBuilder().
+		WithScheme(s).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*authorizationv1.SubjectAccessReview); ok {
+					return nil
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).
+		Build()
+}
+
+func newGroupAdminAdmissionContext(user authenticationv1.UserInfo) context.Context {
+	return admission.NewContextWithRequest(context.Background(), admission.Request{UserInfo: user})
+}
+
+var _ = Describe("Workspace Validator group admins", func() {
+	const (
+		adminGroupID = "0b9d2c4e-51f7-4a86-9d3b-7e2a1c6f8d05"
+		editGroupID  = "3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c"
+		viewGroupID  = "c81e7a90-2d6b-4f13-8b4a-95d0e3f7a162"
+	)
+
+	var (
+		validator WorkspaceCustomValidator
+		oldWs     *tenantv1alpha1.Workspace
+		dave      authenticationv1.UserInfo
+	)
+
+	BeforeEach(func() {
+		validator = WorkspaceCustomValidator{Reader: newNamespaceReader(), Client: newAccessReviewDenyingClient()}
+		oldWs = &tenantv1alpha1.Workspace{
+			Name: "test-workspace",
+			Spec: tenantv1alpha1.WorkspaceSpec{
+				Namespace: "test-ns",
+				Members: []tenantv1alpha1.WorkspaceMember{
+					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
+				},
+				Groups: []tenantv1alpha1.WorkspaceGroup{
+					{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit},
+				},
+			},
+		}
+		dave = authenticationv1.UserInfo{Username: "dave", Groups: []string{editGroupID}}
+	})
+
+	It("should let a member of an admin group update and delete the workspace", func() {
+		oldWs.Spec.Groups[0].Role = tenantv1alpha1.MemberRoleAdmin
+		newWs := oldWs.DeepCopy()
+		newWs.Spec.Groups = append(newWs.Spec.Groups, tenantv1alpha1.WorkspaceGroup{
+			Subject: viewGroupID, Role: tenantv1alpha1.MemberRoleView,
+		})
+
+		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(dave), oldWs, newWs)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = validator.ValidateDelete(newGroupAdminAdmissionContext(dave), oldWs)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("should deny promoting the caller's own group to admin", func() {
+		newWs := oldWs.DeepCopy()
+		newWs.Spec.Groups[0].Role = tenantv1alpha1.MemberRoleAdmin
+
+		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(dave), oldWs, newWs)
+		Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+	})
+
+	It("should deny adding the caller's own group as admin", func() {
+		dave.Groups = []string{adminGroupID}
+		newWs := oldWs.DeepCopy()
+		newWs.Spec.Groups = append(newWs.Spec.Groups, tenantv1alpha1.WorkspaceGroup{
+			Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin,
+		})
+
+		_, err := validator.ValidateUpdate(newGroupAdminAdmissionContext(dave), oldWs, newWs)
+		Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+	})
+
+	It("should deny a member of an edit group deleting the workspace", func() {
+		_, err := validator.ValidateDelete(newGroupAdminAdmissionContext(dave), oldWs)
+		Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+	})
+})
+
+// These go through the admission handler, as it picks the part of an error that
+// the caller gets to see.
+var _ = Describe("Workspace Validator cluster-wide access check", func() {
+	const adminGroupID = "9d1c7f52-3b0e-4a86-8f27-6e5d4c3b2a19"
+
+	var (
+		reviewErr error
+		ws        *tenantv1alpha1.Workspace
+	)
+
+	answer := func(operation admissionv1.Operation, user string, groups ...string) admission.Response {
+		s := runtime.NewScheme()
+		Expect(corev1.AddToScheme(s)).To(Succeed())
+		Expect(tenantv1alpha1.AddToScheme(s)).To(Succeed())
+		raw, err := json.Marshal(ws)
+		Expect(err).NotTo(HaveOccurred())
+
+		req := admission.Request{
+			Operation: operation,
+			UserInfo:  authenticationv1.UserInfo{Username: user, Groups: groups},
+		}
+		if operation != admissionv1.Delete {
+			req.Object.Raw = raw
+		}
+		if operation != admissionv1.Create {
+			req.OldObject.Raw = raw
+		}
+		c := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+				return reviewErr
+			},
+		}).Build()
+		return admission.WithValidator(s, &WorkspaceCustomValidator{Reader: c, Client: c}).
+			Handler.Handle(context.Background(), req)
+	}
+
+	BeforeEach(func() {
+		reviewErr = apierrors.NewForbidden(
+			authorizationv1.Resource("subjectaccessreviews"), "", errors.New("the operator may not create them"))
+		ws = &tenantv1alpha1.Workspace{
+			Name: "test-workspace",
+			Spec: tenantv1alpha1.WorkspaceSpec{
+				Namespace: "test-ns",
+				Members: []tenantv1alpha1.WorkspaceMember{
+					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
+				},
+				Groups: []tenantv1alpha1.WorkspaceGroup{
+					{Role: tenantv1alpha1.MemberRoleAdmin, Subject: adminGroupID},
+				},
+			},
+		}
+	})
+
+	DescribeTable("should refuse with a server error that says the check failed",
+		func(operation admissionv1.Operation) {
+			for _, reviewErr = range []error{reviewErr, context.DeadlineExceeded} {
+				resp := answer(operation, "dave")
+				Expect(resp.Allowed).To(BeFalse())
+				Expect(resp.Result.Code).To(BeEquivalentTo(http.StatusInternalServerError))
+				Expect(resp.Result.Message).To(ContainSubstring(
+					"failed to check cluster-wide access: " + reviewErr.Error()))
+			}
+		},
+		Entry("on create", admissionv1.Create),
+		Entry("on update", admissionv1.Update),
+		Entry("on delete", admissionv1.Delete),
+	)
+
+	DescribeTable("should answer 403 when the check finds no access",
+		func(operation admissionv1.Operation, message string) {
+			reviewErr = nil
+
+			resp := answer(operation, "dave")
+			Expect(resp.Allowed).To(BeFalse())
+			Expect(resp.Result.Code).To(BeEquivalentTo(http.StatusForbidden))
+			Expect(resp.Result.Message).To(ContainSubstring(message))
+		},
+		Entry("on create", admissionv1.Create, "workspace creator must be listed as a member"),
+		Entry("on update", admissionv1.Update, "only users with the 'admin' role"),
+		Entry("on delete", admissionv1.Delete, "only users with the 'admin' role"),
+	)
+
+	DescribeTable("should not need the check for a caller whose access is known without it",
+		func(operation admissionv1.Operation, user string, groups ...string) {
+			Expect(answer(operation, user, groups...).Allowed).To(BeTrue())
+		},
+		Entry("an admin member on create", admissionv1.Create, "alice"),
+		Entry("an admin member on update", admissionv1.Update, "alice"),
+		Entry("an admin member on delete", admissionv1.Delete, "alice"),
+		Entry("a member of an admin group on update", admissionv1.Update, "dave", adminGroupID),
+		Entry("a member of an admin group on delete", admissionv1.Delete, "dave", adminGroupID),
+		Entry("a privileged group on create", admissionv1.Create, "root", "system:masters"),
+		Entry("a privileged group on update", admissionv1.Update, "root", "system:masters"),
+		Entry("a privileged group on delete", admissionv1.Delete, "root", "system:masters"),
+	)
 })

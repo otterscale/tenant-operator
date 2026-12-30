@@ -40,6 +40,12 @@ import (
 	"github.com/otterscale/tenant-operator/internal/workspace"
 )
 
+const (
+	adminGroupID = "0b9d2c4e-51f7-4a86-9d3b-7e2a1c6f8d05"
+	editGroupID  = "3f2b8c1e-7a4d-4e9b-9c65-0d1e2f3a4b5c"
+	viewGroupID  = "c81e7a90-2d6b-4f13-8b4a-95d0e3f7a162"
+)
+
 func newWorkspace(members []tenantv1alpha1.WorkspaceMember) *tenantv1alpha1.Workspace {
 	return newWorkspaceWithName("test-workspace", "test-ns", members)
 }
@@ -135,6 +141,16 @@ var _ = Describe("AuthorizeCreation", func() {
 			Entry("non-privileged group does not help",
 				authenticationv1.UserInfo{Username: "mallory", Groups: []string{"system:authenticated"}}, false),
 		)
+
+		It("should deny a creator who is admin only through a group", func() {
+			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+				{Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin},
+			}
+
+			err := workspace.AuthorizeCreation(ctx, c,
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{adminGroupID}}, ws)
+			Expect(err).To(MatchError(ContainSubstring("workspace creator must be listed as a member with the 'admin' role")))
+		})
 	})
 
 })
@@ -205,6 +221,84 @@ var _ = Describe("AuthorizeModification", func() {
 		)
 	})
 
+	Context("group roles", func() {
+		BeforeEach(func() {
+			ctx = context.Background()
+			c = newFakeClient(nil)
+			ws = newWorkspace([]tenantv1alpha1.WorkspaceMember{
+				{Role: tenantv1alpha1.MemberRoleAdmin, Subject: "alice"},
+				{Role: tenantv1alpha1.MemberRoleView, Subject: "bob"},
+			})
+			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+				{Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin, Name: new("dev-admins")},
+				{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit, Name: new("dev-team")},
+				{Subject: viewGroupID, Role: tenantv1alpha1.MemberRoleView},
+			}
+		})
+
+		DescribeTable("should allow or deny based on the caller's groups",
+			func(user authenticationv1.UserInfo, shouldSucceed bool) {
+				err := workspace.AuthorizeModification(ctx, c, user, ws)
+				if shouldSucceed {
+					Expect(err).NotTo(HaveOccurred())
+				} else {
+					Expect(err).To(HaveOccurred())
+				}
+			},
+			Entry("member of an admin group is allowed",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{adminGroupID}}, true),
+			Entry("admin group among other groups is allowed",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"system:authenticated", "oidc:user", adminGroupID}}, true),
+			Entry("member of an edit group is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{editGroupID}}, false),
+			Entry("member of a view group is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{viewGroupID}}, false),
+			Entry("view member who is also in an admin group is allowed",
+				authenticationv1.UserInfo{Username: "bob", Groups: []string{adminGroupID}}, true),
+			Entry("admin member who is also in a view group is allowed",
+				authenticationv1.UserInfo{Username: "alice", Groups: []string{viewGroupID}}, true),
+			Entry("client role named like the admin group's id is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:" + adminGroupID}}, false),
+			Entry("client role named like the admin role is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"oidc:admin"}}, false),
+			Entry("admin group's display name is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{"dev-admins"}}, false),
+			Entry("admin group's id in uppercase is denied",
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{strings.ToUpper(adminGroupID)}}, false),
+			Entry("username equal to the admin group's id is denied",
+				authenticationv1.UserInfo{Username: adminGroupID}, false),
+		)
+
+		It("should go by the id when a group's display name is another group's id", func() {
+			ws.Spec.Groups = []tenantv1alpha1.WorkspaceGroup{
+				{Subject: adminGroupID, Role: tenantv1alpha1.MemberRoleAdmin, Name: new(editGroupID)},
+				{Subject: editGroupID, Role: tenantv1alpha1.MemberRoleEdit, Name: new(adminGroupID)},
+			}
+
+			Expect(workspace.AuthorizeModification(ctx, c,
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{editGroupID}}, ws)).NotTo(Succeed())
+			Expect(workspace.AuthorizeModification(ctx, c,
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{adminGroupID}}, ws)).To(Succeed())
+		})
+
+		It("should deny a caller whose group has the id of a personal admin", func() {
+			ws = newWorkspace([]tenantv1alpha1.WorkspaceMember{
+				{Role: tenantv1alpha1.MemberRoleAdmin, Subject: editGroupID},
+			})
+
+			err := workspace.AuthorizeModification(ctx, c,
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{editGroupID}}, ws)
+			Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+		})
+
+		It("should tell a denied caller that an admin group also counts", func() {
+			err := workspace.AuthorizeModification(ctx, c,
+				authenticationv1.UserInfo{Username: "dave", Groups: []string{editGroupID}}, ws)
+			Expect(err).To(MatchError(ContainSubstring("only users with the 'admin' role")))
+			Expect(err).To(MatchError(ContainSubstring("group")))
+		})
+	})
+
 	Context("with empty members", func() {
 		BeforeEach(func() {
 			ctx = context.Background()
@@ -226,9 +320,7 @@ var _ = Describe("AuthorizeModification", func() {
 		})
 	})
 
-	// The authorizer is the only source of truth now, so a caller it denies is
-	// denied however the cluster's RBAC happens to be shaped.
-	Context("authorizer failures", func() {
+	Context("without cluster-wide access", func() {
 		It("should deny a user the authorizer does not grant cluster-wide access", func() {
 			err := workspace.AuthorizeModification(context.Background(), newFakeClient([]string{"someone-else"}),
 				authenticationv1.UserInfo{Username: "tricky-user"}, newWorkspace(nil))
